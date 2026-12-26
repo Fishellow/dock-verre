@@ -1124,7 +1124,7 @@ impl App {
                     g.text(&format!("{}°", v.now), rect(18.0, 10.0, 110.0, 58.0), 50.0, true, false, false, cream(1.0));
                     g.text(&v.city, rect(118.0, 16.0, lw - 134.0, 26.0), if v.city.chars().count() > 18 { 14.0 } else { 17.0 }, true, false, false, cream(1.0));
                     g.text(v.sky, rect(118.0, 44.0, lw - 134.0, 20.0), 13.0, false, false, false, cream(0.9));
-                    g.text(&format!("de {}° à {}°   demain {}°", v.low, v.high, v.tomorrow), rect(18.0, 68.0, lw - 34.0, 20.0), 13.0, false, false, false, cream(0.92));
+                    g.text(&format!("de {}° à {}°   demain {}°", v.low, v.high, v.tomorrow), rect(18.0, 64.0, lw - 34.0, 20.0), 13.0, false, false, false, cream(0.92));
                 }
             }
             CALENDAR => {
