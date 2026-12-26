@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const W: f32 = 760.0;
-pub const H: f32 = 700.0;
+pub const H: f32 = 756.0;
 const CREAM: (f32, f32, f32) = (0.91, 0.89, 0.85);
 const INK: (f32, f32, f32) = (0.07, 0.06, 0.055);
 
@@ -37,7 +37,8 @@ pub enum Act {
     DeskStyle(usize),
     Select(usize),
     SizePreset(usize),
-    Back(usize),
+    Skin(usize),
+    SkinAll,
     City,
     Widget(usize),
     Size(usize),
@@ -382,7 +383,7 @@ impl Panel {
         let size = if w.size[n] < 80.0 { 0 } else if w.size[n] < 105.0 { 1 } else { 2 };
         self.choice(r, 492.0, ["Petit", "Moyen", "Grand"], size, Act::SizePreset);
         if n == 3 {
-            self.title("STYLE", r, 530.0);
+            self.title("AFFICHAGE", r, 530.0);
             self.choice(r, 552.0, ["Étiquette", "Icônes", "Liste"], w.desk, Act::DeskStyle);
         } else if n == 4 {
             self.title("VILLE  (Entrée pour enregistrer)", r, 530.0);
@@ -396,12 +397,27 @@ impl Panel {
             self.hits.push((field, Act::City));
         }
 
-        // Pour tous les widgets
-        self.title("FOND DE TOUS LES WIDGETS", 24.0, 580.0);
-        let back = if w.back < 20.0 { 0 } else if w.back < 75.0 { 1 } else { 2 };
-        self.choice(24.0, 604.0, ["Aucun", "Léger", "Papier"], back, Act::Back);
-        self.widget_switch("Versions compactes", r, 590.0, w.compact, 10);
-        self.widget_switch("Icônes Windows sur le bureau", r, 622.0, w.icons, 11);
+        // Style du widget choisi
+        self.title("STYLE DE CE WIDGET", 24.0, 576.0);
+        let step = (W - 48.0) / crate::wconf::STYLES.len() as f32;
+        self.g.fill(rect(24.0, 600.0, W - 48.0, 32.0), 10.0, white(0.08));
+        for (i, name) in crate::wconf::STYLES.iter().enumerate() {
+            let chip = rect(27.0 + i as f32 * step, 603.0, step - 6.0, 26.0);
+            let on = w.skin[n] == i;
+            if on {
+                self.g.fill(chip, 8.0, cream(1.0));
+            } else if self.over == Act::Skin(i) {
+                self.g.fill(chip, 8.0, white(0.12));
+            }
+            self.g.text(name, chip, 12.5, on, true, if on { color(INK.0, INK.1, INK.2, 1.0) } else { white(0.95) });
+            self.hits.push((chip, Act::Skin(i)));
+        }
+        let all = rect(24.0, 650.0, 200.0, 30.0);
+        self.g.fill(all, 10.0, white(if self.over == Act::SkinAll { 0.2 } else { 0.09 }));
+        self.g.text("Mettre ce style partout", all, 12.5, false, true, white(0.95));
+        self.hits.push((all, Act::SkinAll));
+        self.widget_switch("Versions compactes", r, 642.0, w.compact, 10);
+        self.widget_switch("Icônes Windows sur le bureau", r, 670.0, w.icons, 11);
     }
 
     /// Une touche tapée dans le champ de la ville.

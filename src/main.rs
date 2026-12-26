@@ -1553,8 +1553,12 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                                 p.widgets.size[p.selected] = [65.0, 90.0, 120.0][n];
                                 wconf::save(&p.widgets);
                             }
-                            Act::Back(n) => {
-                                p.widgets.back = [0.0, 45.0, 100.0][n];
+                            Act::Skin(n) => {
+                                p.widgets.skin[p.selected] = n;
+                                wconf::save(&p.widgets);
+                            }
+                            Act::SkinAll => {
+                                p.widgets.skin = [p.widgets.skin[p.selected]; wconf::N];
                                 wconf::save(&p.widgets);
                             }
                             Act::DeskStyle(n) => {

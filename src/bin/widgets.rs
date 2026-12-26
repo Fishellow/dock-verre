@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Media::Control::*;
 use windows::Storage::Streams::DataReader;
@@ -65,7 +65,7 @@ fn dims(kind: usize, conf: &wconf::Conf, open: bool) -> (f32, f32) {
         (3, true) if !open && conf.desk == 2 => (240.0, 232.0),
         (3, true) if !open => (190.0, 66.0),
         (3, _) => (600.0, 440.0),
-        (4, _) => (250.0, 104.0),
+        (4, _) => (290.0, 104.0),
         (5, _) => (270.0, 252.0),
         _ => (230.0, 108.0),
     }
@@ -638,6 +638,8 @@ struct Painter<'a> {
     write: &'a IDWriteFactory,
     /// sans fond, le texte a besoin d'une ombre pour rester lisible
     shadow: bool,
+    skin: usize,
+    inv: (f32, f32, f32),
 }
 
 impl Painter<'_> {
@@ -685,7 +687,7 @@ impl Painter<'_> {
     }
 
     unsafe fn text(&self, s: &str, r: D2D_RECT_F, size: f32, serif: bool, bold: bool, centre: bool, c: D2D1_COLOR_F) {
-        let face = if serif { w!("Times New Roman") } else { w!("Segoe UI") };
+        let face = if serif && self.skin <= 2 { w!("Times New Roman") } else { w!("Segoe UI") };
         let weight = if bold { DWRITE_FONT_WEIGHT_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
         let Ok(format) = self.write.CreateTextFormat(face, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("fr-FR")) else { return };
         let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -698,6 +700,10 @@ impl Painter<'_> {
             let _ = format.SetTrimming(&trim, &sign);
         }
         let t: Vec<u16> = s.encode_utf16().collect();
+        if self.skin == 3 && c.r > 0.5 {
+            let s = rect(r.left, r.top + 1.2, r.right - r.left, r.bottom - r.top);
+            self.rt.DrawText(&t, &format, &s, &self.brush(color((0.0, 0.12, 0.25), 0.55 * c.a)), D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
         // pas d'ombre sous l'encre noire
         if self.shadow && c.r > 0.5 {
             for (dx, dy, a) in [(1.0, 1.0, 0.85), (-1.0, 1.0, 0.6), (1.0, -1.0, 0.6), (-1.0, -1.0, 0.6), (0.0, 2.5, 0.5)] {
@@ -736,26 +742,113 @@ impl Painter<'_> {
         self.rt.DrawBitmap(&bmp, Some(&out), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
     }
 
-    /// Le fond commun : ombre, bord de papier crème, feuille noire tramée.
-    unsafe fn card(&self, w: f32, h: f32, seed: u32, back: f32) {
+    unsafe fn round(&self, r: D2D_RECT_F, radius: f32, c: D2D1_COLOR_F) {
+        self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &self.brush(c));
+    }
+
+    unsafe fn line(&self, r: D2D_RECT_F, radius: f32, c: D2D1_COLOR_F) {
+        self.rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &self.brush(c), 1.2, None);
+    }
+
+    /// Une étiquette : déchirée pour les styles en papier, arrondie pour les autres.
+    unsafe fn tag(&self, x: f32, y: f32, w: f32, h: f32, jag: f32, seed: u32, c: D2D1_COLOR_F) {
+        if self.skin <= 2 {
+            self.polygon(&Self::torn(x, y, w, h, jag, seed), c);
+        } else {
+            self.round(rect(x, y, w, h), (h / 2.0).min(11.0), c);
+        }
+    }
+
+    /// Trois couleurs fondues de haut en bas.
+    unsafe fn blend(&self, r: D2D_RECT_F, radius: f32, colors: [D2D1_COLOR_F; 3]) {
+        let stops = [0.0, 0.55, 1.0].into_iter().zip(colors).map(|(position, color)| D2D1_GRADIENT_STOP { position, color }).collect::<Vec<_>>();
+        let Ok(list) = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: r.left, y: r.top }, endPoint: D2D_POINT_2F { x: r.left, y: r.bottom } };
+        let Ok(brush) = self.rt.CreateLinearGradientBrush(&ends, None, &list) else { return };
+        self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &brush);
+    }
+
+    /// Le fond du widget, selon son style.
+    unsafe fn card(&self, w: f32, h: f32, seed: u32) {
         // presque invisible, mais on peut attraper le widget n'importe où
         self.fill(rect(8.0, 8.0, w - 24.0, h - 26.0), color((0.0, 0.0, 0.0), 0.006));
-        if back <= 0.0 {
-            return;
+        let face = rect(4.0, 4.0, w - 15.0, h - 17.0);
+        let drop = rect(7.0, 9.0, w - 15.0, h - 17.0);
+        let black = (0.0, 0.0, 0.0);
+        let white = (1.0, 1.0, 1.0);
+        match self.skin {
+            1 => {
+                self.polygon(&Self::torn(11.0, 13.0, w - 14.0, h - 16.0, 4.0, seed), color(black, 0.42));
+                self.polygon(&Self::torn(3.0, 3.0, w - 14.0, h - 16.0, 3.5, seed + 9000), color(CREAM, 1.0));
+                self.polygon(&Self::torn(10.0, 10.0, w - 28.0, h - 30.0, 3.0, seed + 500), color(INK, 0.97));
+                self.halftone(w, h, color(CREAM, 0.13), false);
+            }
+            2 => {
+                // papier blanc froissé, encre et rouge, comme un collage
+                let red = (0.86, 0.06, 0.05);
+                self.polygon(&Self::torn(10.0, 12.0, w - 14.0, h - 16.0, 4.5, seed), color(black, 0.45));
+                self.polygon(&Self::torn(3.0, 3.0, w - 14.0, h - 16.0, 4.5, seed + 9000), color((0.945, 0.935, 0.915), 1.0));
+                for k in 0..7 {
+                    let x = w - 20.0 - noise(seed + 40 + k) * 30.0;
+                    let y = 11.0 + noise(seed + 60 + k) * 10.0;
+                    self.dot(x, y, 4.0 + noise(seed + 80 + k) * 8.0, color(red, 0.16));
+                }
+                self.halftone(w, h, color(black, 0.20), true);
+                // le fil rouge
+                let mut before = (8.0, h - 30.0);
+                for k in 1..=24 {
+                    let t = k as f32 / 24.0;
+                    let next = (8.0 + t * (w - 26.0), h - 30.0 + (t * 7.0).sin() * 6.0 + t * 8.0);
+                    self.rt.DrawLine(D2D_POINT_2F { x: before.0, y: before.1 }, D2D_POINT_2F { x: next.0, y: next.1 }, &self.brush(color(red, 0.75)), 1.3, None);
+                    before = next;
+                }
+                self.polygon(&Self::torn(w - 62.0, 1.0, 34.0, 11.0, 1.5, seed + 7), color(black, 0.82));
+            }
+            3 => {
+                // Frutiger Aero : ciel, herbe, reflet et bulles
+                self.round(drop, 20.0, color(black, 0.28));
+                self.blend(face, 20.0, [color((0.56, 0.84, 1.0), 0.97), color((0.09, 0.52, 0.86), 0.97), color((0.36, 0.74, 0.24), 0.97)]);
+                for k in 0..5 {
+                    let r = 5.0 + noise(seed + 30 + k) * 11.0;
+                    let x = w - 34.0 - noise(seed + 10 + k) * (w * 0.5);
+                    let y = 14.0 + noise(seed + 20 + k) * (h - 48.0);
+                    self.dot(x, y, r, color(white, 0.13));
+                    self.dot(x - r * 0.35, y - r * 0.35, r * 0.28, color(white, 0.65));
+                }
+                self.blend(rect(face.left + 5.0, face.top + 3.0, w - 25.0, (h - 17.0) * 0.44), 15.0, [color(white, 0.62), color(white, 0.22), color(white, 0.04)]);
+                self.line(face, 20.0, color(white, 0.85));
+            }
+            4 => {
+                self.round(drop, 16.0, color(black, 0.3));
+                self.round(face, 16.0, color((0.055, 0.055, 0.06), 0.97));
+                self.line(face, 16.0, color(white, 0.09));
+            }
+            5 => {
+                self.round(drop, 16.0, color(black, 0.25));
+                self.round(face, 16.0, color((0.97, 0.97, 0.965), 0.98));
+            }
+            6 => {
+                self.round(drop, 18.0, color(black, 0.14));
+                self.round(face, 18.0, color((0.04, 0.045, 0.055), 0.64));
+                self.blend(face, 18.0, [color(white, 0.17), color(white, 0.06), color(white, 0.03)]);
+                self.line(face, 18.0, color(white, 0.38));
+            }
+            _ => {}
         }
-        self.polygon(&Self::torn(11.0, 13.0, w - 14.0, h - 16.0, 4.0, seed), color((0.0, 0.0, 0.0), 0.42 * back));
-        self.polygon(&Self::torn(3.0, 3.0, w - 14.0, h - 16.0, 3.5, seed + 9000), color(CREAM, back));
-        self.polygon(&Self::torn(10.0, 10.0, w - 28.0, h - 30.0, 3.0, seed + 500), color(INK, 0.97 * back));
-        // trame de points, plus dense dans un coin
+    }
+
+    /// Trame de points, plus dense dans un coin.
+    unsafe fn halftone(&self, w: f32, h: f32, c: D2D1_COLOR_F, low: bool) {
         let step = 9.0;
         let mut y = 20.0;
         let mut row = 0;
         while y < h - 26.0 {
             let mut x = 20.0 + if row % 2 == 0 { 0.0 } else { step / 2.0 };
             while x < w - 24.0 {
-                let near = 1.0 - (((w - x).powi(2) + y.powi(2)).sqrt() / (w * 0.75)).min(1.0);
+                let (dx, dy, reach) = if low { (x, h - y, w * 0.42) } else { (w - x, y, w * 0.75) };
+                let near = 1.0 - ((dx * dx + dy * dy).sqrt() / reach).min(1.0);
                 if near > 0.05 {
-                    self.dot(x, y, 0.4 + near * 2.0, color(CREAM, 0.13 * back));
+                    self.dot(x, y, 0.4 + near * 2.0, c);
                 }
                 x += step;
             }
@@ -833,7 +926,8 @@ impl App {
             }
         }
         self.fit(i);
-        let (compact, open, back) = (self.conf.compact, self.open, self.conf.back / 100.0);
+        let (compact, open) = (self.conf.compact, self.open);
+        let skin = self.conf.skin[kind];
         let (lw, lh) = dims(kind, &self.conf, open);
         let cover = if kind == MUSIC {
             TRACK.lock().unwrap().as_ref().and_then(|t| decode(&self.imaging, &t.cover))
@@ -853,16 +947,22 @@ impl App {
         rt.SetTransform(&Matrix3x2 { M11: wd.scale, M12: 0.0, M21: 0.0, M22: wd.scale, M31: 0.0, M32: 0.0 });
         rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        let g = Painter { rt: &rt, factory: &factory, write: &write, shadow: back < 0.7 };
-        g.card(lw, lh, 40 + kind as u32 * 97, back);
-        let cream = |a: f32| color(CREAM, a);
+        // encre claire sur les fonds sombres, foncée sur les fonds clairs
+        let (fg, inv) = match skin {
+            2 | 5 => ((0.06, 0.05, 0.05), (0.95, 0.94, 0.92)),
+            3 => ((1.0, 1.0, 1.0), (0.02, 0.22, 0.40)),
+            _ => (CREAM, INK),
+        };
+        let g = Painter { rt: &rt, factory: &factory, write: &write, shadow: skin == 0, skin, inv };
+        g.card(lw, lh, 40 + kind as u32 * 97);
+        let cream = |a: f32| color(fg, a);
         match kind {
             HOUR if compact => {
                 let t = GetLocalTime();
                 g.text(&format!("{:02}:{:02}", t.wHour, t.wMinute), rect(0.0, 8.0, lw - 6.0, 60.0), 56.0, true, false, true, cream(1.0));
                 let day = ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."][t.wDayOfWeek as usize % 7];
                 let month = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"][(t.wMonth as usize + 11) % 12];
-                g.text(&format!("{day} {} {month}", t.wDay), rect(0.0, 66.0, lw - 6.0, 22.0), 16.0, true, false, true, cream(0.92));
+                g.text(&format!("{day} {} {month}", t.wDay), rect(0.0, 63.0, lw - 6.0, 22.0), 16.0, true, false, true, cream(0.92));
             }
             CLAUDE if compact => {
                 let u = USAGE.lock().unwrap().clone().unwrap_or_default();
@@ -881,11 +981,11 @@ impl App {
                 let t = TRACK.lock().unwrap().clone();
                 let art = rect(16.0, 15.0, 56.0, 56.0);
                 wd.hits.push((art, Act::Spotify));
-                g.polygon(&Painter::torn(art.left - 3.0, art.top - 3.0, 62.0, 62.0, 1.5, 7), cream(0.95));
+                g.tag(art.left - 3.0, art.top - 3.0, 62.0, 62.0, 1.5, 7, cream(0.95));
                 match &cover {
                     Some((w, h, p)) => g.image(*w, *h, p, art),
                     None => {
-                        g.fill(art, color(INK, 1.0));
+                        g.fill(art, color(g.inv, 1.0));
                         g.text("♪", art, 26.0, true, false, true, cream(0.6));
                     }
                 }
@@ -900,7 +1000,7 @@ impl App {
                     let r = rect(cx - 13.0, 28.0, 26.0, 30.0);
                     let hot = wd.over == Some(act);
                     if hot {
-                        g.polygon(&Painter::torn(r.left, r.top, 26.0, 30.0, 1.5, 90 + n as u32), cream(1.0));
+                        g.tag(r.left, r.top, 26.0, 30.0, 1.5, 90 + n as u32, cream(1.0));
                     }
                     let shapes = |dx: f32, ink: D2D1_COLOR_F| {
                         let tri = |x: f32, dir: f32| g.polygon(&[(x - 4.0 * dir + dx, 37.0 + dx), (x + 5.0 * dir + dx, 43.0 + dx), (x - 4.0 * dir + dx, 49.0 + dx)], ink);
@@ -923,13 +1023,13 @@ impl App {
                     if !hot {
                         shapes(1.2, color((0.0, 0.0, 0.0), 0.75));
                     }
-                    shapes(0.0, if hot { color(INK, 1.0) } else { cream(0.98) });
+                    shapes(0.0, if hot { color(g.inv, 1.0) } else { cream(0.98) });
                     wd.hits.push((r, act));
                 }
             }
             DESK if compact && !open && self.conf.desk == 0 => {
                 if wd.over == Some(Act::Fold) {
-                    g.polygon(&Painter::torn(10.0, 8.0, 164.0, 48.0, 2.0, 11), color(INK, 0.8));
+                    g.tag(10.0, 8.0, 164.0, 48.0, 2.0, 11, color(g.inv, 0.8));
                 }
                 g.text("Bureau", rect(20.0, 14.0, 100.0, 34.0), 26.0, true, false, false, cream(1.0));
                 g.text(&format!("{}", self.items.len()), rect(122.0, 18.0, 50.0, 30.0), 17.0, true, false, false, cream(0.75));
@@ -969,11 +1069,11 @@ impl App {
                 let t = TRACK.lock().unwrap().clone();
                 let art = rect(26.0, 30.0, 96.0, 96.0);
                 wd.hits.push((art, Act::Spotify));
-                g.polygon(&Painter::torn(art.left - 4.0, art.top - 4.0, 104.0, 104.0, 2.0, 7), cream(0.95));
+                g.tag(art.left - 4.0, art.top - 4.0, 104.0, 104.0, 2.0, 7, cream(0.95));
                 match &cover {
                     Some((w, h, p)) => g.image(*w, *h, p, art),
                     None => {
-                        g.fill(art, color(INK, 1.0));
+                        g.fill(art, color(g.inv, 1.0));
                         g.text("♪", art, 40.0, true, false, true, cream(0.6));
                     }
                 }
@@ -992,9 +1092,9 @@ impl App {
                     let r = rect(cx - 22.0, 132.0, 44.0, 36.0);
                     let hot = wd.over == Some(act);
                     if hot || n == 1 {
-                        g.polygon(&Painter::torn(r.left, r.top, 44.0, 36.0, 2.0, 90 + n as u32), cream(if hot { 1.0 } else { 0.88 }));
+                        g.tag(r.left, r.top, 44.0, 36.0, 2.0, 90 + n as u32, cream(if hot { 1.0 } else { 0.88 }));
                     }
-                    let ink = if hot || n == 1 { color(INK, 1.0) } else { cream(0.95) };
+                    let ink = if hot || n == 1 { color(g.inv, 1.0) } else { cream(0.95) };
                     let tri = |x: f32, dir: f32| g.polygon(&[(x - 6.0 * dir, 142.0), (x + 7.0 * dir, 150.0), (x - 6.0 * dir, 158.0)], ink);
                     match n {
                         0 => {
@@ -1022,9 +1122,9 @@ impl App {
                     g.text("réglages, onglet Widgets.", rect(18.0, 66.0, 220.0, 20.0), 13.0, false, false, false, cream(0.9));
                 } else {
                     g.text(&format!("{}°", v.now), rect(18.0, 10.0, 110.0, 58.0), 50.0, true, false, false, cream(1.0));
-                    g.text(&v.city, rect(120.0, 16.0, 118.0, 26.0), 17.0, true, false, false, cream(1.0));
-                    g.text(v.sky, rect(120.0, 44.0, 118.0, 20.0), 13.0, false, false, false, cream(0.9));
-                    g.text(&format!("de {}° à {}°   demain {}°", v.low, v.high, v.tomorrow), rect(18.0, 70.0, 220.0, 20.0), 13.0, false, false, false, cream(0.8));
+                    g.text(&v.city, rect(118.0, 16.0, lw - 134.0, 26.0), if v.city.chars().count() > 18 { 14.0 } else { 17.0 }, true, false, false, cream(1.0));
+                    g.text(v.sky, rect(118.0, 44.0, lw - 134.0, 20.0), 13.0, false, false, false, cream(0.9));
+                    g.text(&format!("de {}° à {}°   demain {}°", v.low, v.high, v.tomorrow), rect(18.0, 68.0, lw - 34.0, 20.0), 13.0, false, false, false, cream(0.92));
                 }
             }
             CALENDAR => {
@@ -1044,9 +1144,9 @@ impl App {
                     let r = rect(18.0 + (cell % 7) as f32 * 33.0, 72.0 + (cell / 7) as f32 * 27.0, 30.0, 25.0);
                     let today = d == t.wDay as i32;
                     if today {
-                        g.polygon(&Painter::torn(r.left, r.top, 30.0, 25.0, 1.5, 41), cream(1.0));
+                        g.tag(r.left, r.top, 30.0, 25.0, 1.5, 41, cream(1.0));
                     }
-                    g.text(&d.to_string(), r, 14.0, true, today, true, if today { color(INK, 1.0) } else { cream(0.95) });
+                    g.text(&d.to_string(), r, 14.0, true, today, true, if today { color(g.inv, 1.0) } else { cream(0.95) });
                 }
             }
             SYSTEM => {
@@ -1055,7 +1155,7 @@ impl App {
                     let y = 16.0 + n as f32 * 40.0;
                     g.text(name, rect(18.0, y, 130.0, 22.0), 16.0, true, false, false, cream(1.0));
                     g.text(&format!("{v} %"), rect(160.0, y, 60.0, 22.0), 16.0, true, false, false, cream(0.9));
-                    g.fill(rect(19.0, y + 26.0, 190.0, 6.0), color((0.0, 0.0, 0.0), 0.6));
+                    g.fill(rect(19.0, y + 26.0, 190.0, 6.0), cream(0.22));
                     g.fill(rect(18.0, y + 25.0, 190.0 * v as f32 / 100.0, 6.0), cream(0.95));
                 }
             }
@@ -1080,7 +1180,7 @@ impl App {
                 if tasks.iter().any(|t| t.0) {
                     let r = rect(174.0, 16.0, 78.0, 24.0);
                     if wd.over == Some(Act::Clean) {
-                        g.polygon(&Painter::torn(r.left, r.top, 78.0, 24.0, 1.5, 61), cream(0.25));
+                        g.tag(r.left, r.top, 78.0, 24.0, 1.5, 61, cream(0.25));
                     }
                     g.text("nettoyer", r, 12.0, false, false, true, cream(0.75));
                     wd.hits.push((r, Act::Clean));
@@ -1089,7 +1189,7 @@ impl App {
                 for (row, (done, text)) in tasks.iter().enumerate().skip(first) {
                     let y = 50.0 + (row - first) as f32 * 28.0;
                     let dot = rect(20.0, y + 6.0, 14.0, 14.0);
-                    g.polygon(&Painter::torn(dot.left, dot.top, 14.0, 14.0, 1.0, row as u32), cream(if *done { 1.0 } else { 0.35 }));
+                    g.tag(dot.left, dot.top, 14.0, 14.0, 1.0, row as u32, cream(if *done { 1.0 } else { 0.35 }));
                     g.hand(text, rect(44.0, y, lw - 66.0, 28.0), 17.0, cream(if *done { 0.45 } else { 1.0 }));
                     if *done {
                         g.fill(rect(44.0, y + 13.0, (text.chars().count() as f32 * 8.5).min(lw - 70.0), 2.0), cream(0.6));
@@ -1115,8 +1215,8 @@ impl App {
                         for (n, m) in [5u64, 15, 25].into_iter().enumerate() {
                             let r = rect(18.0 + n as f32 * 66.0, 52.0, 58.0, 34.0);
                             let hot = wd.over == Some(Act::Minutes(m));
-                            g.polygon(&Painter::torn(r.left, r.top, 58.0, 34.0, 1.5, 70 + n as u32), if hot { cream(1.0) } else { color(INK, 0.85) });
-                            g.text(&format!("{m} min"), r, 14.0, true, false, true, if hot { color(INK, 1.0) } else { cream(1.0) });
+                            g.tag(r.left, r.top, 58.0, 34.0, 1.5, 70 + n as u32, if hot { cream(1.0) } else { color(g.inv, 0.85) });
+                            g.text(&format!("{m} min"), r, 14.0, true, false, true, if hot { color(g.inv, 1.0) } else { cream(1.0) });
                             wd.hits.push((r, Act::Minutes(m)));
                         }
                     }
@@ -1127,7 +1227,7 @@ impl App {
                     let r = rect(14.0 + slot as f32 * 62.0, 16.0, 58.0, 62.0);
                     let act = Act::Open(first + slot);
                     if wd.over == Some(act) {
-                        g.polygon(&Painter::torn(r.left, r.top, 58.0, 62.0, 2.0, 600 + slot as u32), color(INK, 0.8));
+                        g.tag(r.left, r.top, 58.0, 62.0, 2.0, 600 + slot as u32, color(g.inv, 0.8));
                     }
                     if let Some(Some((w, h, p))) = self.icons.get(&it.path) {
                         g.image(*w, *h, p, rect(r.left + 7.0, r.top + 9.0, 44.0, 44.0));
@@ -1135,7 +1235,7 @@ impl App {
                     wd.hits.push((r, act));
                 }
                 let more = rect(264.0, 30.0, 34.0, 34.0);
-                g.polygon(&Painter::torn(more.left, more.top, 34.0, 34.0, 1.5, 13), color(INK, if wd.over == Some(Act::Fold) { 1.0 } else { 0.8 }));
+                g.tag(more.left, more.top, 34.0, 34.0, 1.5, 13, color(g.inv, if wd.over == Some(Act::Fold) { 1.0 } else { 0.8 }));
                 g.text("＋", more, 18.0, false, false, true, cream(1.0));
                 wd.hits.push((more, Act::Fold));
             }
@@ -1153,7 +1253,7 @@ impl App {
                     let r = rect(14.0, 48.0 + row as f32 * 27.0, 208.0, 26.0);
                     let act = Act::Open(first + row);
                     if wd.over == Some(act) {
-                        g.polygon(&Painter::torn(r.left, r.top, 208.0, 26.0, 1.5, 620 + row as u32), color(INK, 0.85));
+                        g.tag(r.left, r.top, 208.0, 26.0, 1.5, 620 + row as u32, color(g.inv, 0.85));
                     }
                     if let Some(Some((w, h, p))) = self.icons.get(&it.path) {
                         g.image(*w, *h, p, rect(r.left + 4.0, r.top + 3.0, 20.0, 20.0));
@@ -1170,16 +1270,16 @@ impl App {
                     let on = self.tab == n;
                     let hot = wd.over == Some(Act::Tab(n));
                     if on || hot {
-                        g.polygon(&Painter::torn(r.left, r.top, 78.0, 28.0, 2.0, 300 + n as u32), cream(if on { 1.0 } else { 0.18 }));
+                        g.tag(r.left, r.top, 78.0, 28.0, 2.0, 300 + n as u32, cream(if on { 1.0 } else { 0.18 }));
                     }
-                    g.text(label, r, 14.0, true, on, true, if on { color(INK, 1.0) } else { cream(0.85) });
+                    g.text(label, r, 14.0, true, on, true, if on { color(g.inv, 1.0) } else { cream(0.85) });
                     wd.hits.push((r, Act::Tab(n)));
                     x += 80.0;
                 }
                 if compact {
                     let r = rect(554.0, 24.0, 28.0, 28.0);
                     if wd.over == Some(Act::Fold) {
-                        g.polygon(&Painter::torn(r.left, r.top, 28.0, 28.0, 1.5, 12), cream(0.25));
+                        g.tag(r.left, r.top, 28.0, 28.0, 1.5, 12, cream(0.25));
                     }
                     g.text("✕", r, 14.0, false, false, true, cream(0.9));
                     wd.hits.push((r, Act::Fold));
@@ -1188,7 +1288,7 @@ impl App {
                     let r = rect(26.0 + (slot % COLS) as f32 * 108.0, 62.0 + (slot / COLS) as f32 * 111.0, 104.0, 108.0);
                     let act = Act::Open(first + slot);
                     if wd.over == Some(act) {
-                        g.polygon(&Painter::torn(r.left, r.top, 104.0, 110.0, 2.5, 600 + slot as u32), cream(0.17));
+                        g.tag(r.left, r.top, 104.0, 110.0, 2.5, 600 + slot as u32, cream(0.17));
                     }
                     if let Some(Some((w, h, p))) = self.icons.get(&it.path) {
                         g.image(*w, *h, p, rect(r.left + 18.0, r.top + 8.0, 68.0, 68.0));
@@ -1542,6 +1642,15 @@ unsafe fn menu(app: &mut App, hwnd: HWND) {
     }
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
     let kind = app.index(hwnd).map(|i| app.widgets[i].kind).unwrap_or(0);
+    if let Ok(styles) = CreatePopupMenu() {
+        for (n, name) in wconf::STYLES.iter().enumerate() {
+            let t = wide(name);
+            let _ = AppendMenuW(styles, check(app.conf.skin[kind] == n), 40 + n, PCWSTR(t.as_ptr()));
+        }
+        let _ = AppendMenuW(styles, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(styles, MF_STRING, 47, w!("Mettre ce style partout"));
+        let _ = AppendMenuW(m, MF_POPUP, styles.0 as usize, w!("Style de ce widget"));
+    }
     let _ = AppendMenuW(m, check(app.conf.lock[kind]), 30, w!("Verrouiller ce widget"));
     let _ = AppendMenuW(m, check(app.conf.lock.iter().all(|&l| l)), 31, w!("Verrouiller tous les widgets"));
     let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
@@ -1558,6 +1667,8 @@ unsafe fn menu(app: &mut App, hwnd: HWND) {
     match chosen {
         10..=19 => conf.show[chosen - 10] = !conf.show[chosen - 10],
         30 => conf.lock[kind] = !conf.lock[kind],
+        40..=46 => conf.skin[kind] = chosen - 40,
+        47 => conf.skin = [conf.skin[kind]; N],
         31 => conf.lock = [!conf.lock.iter().all(|&l| l); N],
         20 => conf.icons = !icons_shown(),
         21 => set_start(!starting),
@@ -1748,6 +1859,9 @@ unsafe fn run(shot: Option<String>) -> windows::core::Result<()> {
         watch_system();
         std::thread::sleep(Duration::from_secs(if std::env::args().any(|a| a == "--vite") { 3 } else { 45 }));
         app.open = std::env::args().any(|a| a == "--ouvert");
+        if let Some(n) = std::env::args().find_map(|a| a.strip_prefix("--style=").and_then(|n| n.parse::<usize>().ok())) {
+            app.conf.skin = [n; N];
+        }
         for i in 0..N {
             app.draw(i);
             save_png(&app.widgets[i], &format!("{path}-{i}.png"));
