@@ -28,17 +28,16 @@ Everything et `es.exe` (recherche de fichiers).
 
 ## Mises à jour automatiques
 
-Crée à côté de `dock-verre.exe` un fichier `update.txt` contenant :
+`dock-verre.exe` vérifie les « releases » de ce dépôt au lancement puis toutes les six heures, et n'installe
+qu'une version signée par la clé de l'auteur. Pour les couper : un fichier `update.txt` contenant `non`
+à côté du programme.
 
-```
-https://github.com/Fishellow/dock-verre/releases/latest/download/version.txt
-```
+Publier une version (il faut la clé privée) : change `version` dans `Cargo.toml`, lance `.\publier.ps1`,
+puis mets les fichiers de `publication\` dans une release GitHub `vX.Y.Z`.
 
-Le programme ne se met alors à jour qu'à partir de ce dépôt.
+## Installer sans compiler
 
-Pour publier une version : change `version` dans `Cargo.toml`, lance
-`.\publier.ps1 -Base https://github.com/Fishellow/dock-verre/releases/latest/download`,
-puis mets les deux fichiers de `publication\` dans une nouvelle « release » GitHub.
+Télécharge `dock-verre.exe` dans la dernière release, range-le dans un dossier à toi et lance-le.
 
 ## Licences
 
