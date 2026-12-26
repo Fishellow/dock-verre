@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
@@ -318,6 +319,39 @@ fn with_favorites(mine: &[(String, String)], all: Vec<Entry>) -> Vec<Entry> {
     list
 }
 
+/// Ce qui est long à lire est gardé en mémoire : le menu s'ouvre alors tout de suite.
+static CACHE: std::sync::Mutex<Option<(Vec<Entry>, Vec<Entry>)>> = std::sync::Mutex::new(None);
+type Pixels = Option<(u32, u32, Vec<u8>)>;
+static PIXELS: std::sync::Mutex<Option<HashMap<String, Pixels>>> = std::sync::Mutex::new(None);
+
+fn icon_only(path: &str) -> bool {
+    !path.contains(":\\") || path.starts_with("shell:")
+}
+
+fn cached_pixels(path: &str) -> Pixels {
+    if let Some(p) = PIXELS.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
+        return p.clone();
+    }
+    let p = unsafe { crate::gfx::pixels(path, 96, icon_only(path)) };
+    PIXELS.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), p.clone());
+    p
+}
+
+/// Relit les applis et les derniers fichiers en arrière-plan (au lancement, puis après chaque ouverture).
+pub fn prepare() {
+    std::thread::spawn(|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let apps = installed();
+        let files = recent();
+        let used = most_used(&apps);
+        for e in used.iter().take(COLS * ROWS).chain(files.iter().take(8)) {
+            cached_pixels(&e.path);
+        }
+        *CACHE.lock().unwrap() = Some((apps, files));
+        CoUninitialize();
+    });
+}
+
 /// Recherche de fichiers par Everything, dans un fil à part.
 fn searcher() -> (Sender<String>, Found) {
     let (ask, rx) = channel::<String>();
@@ -375,7 +409,7 @@ impl Menu {
         let g = Gfx::new(hwnd, window, monitor, (m.left, m.top), s)?;
         let (ask, found) = searcher();
         let mut menu = Menu {
-            hwnd, monitor, g, close: false, apps: with_favorites(mine, installed()), icons: HashMap::new(), hits: Vec::new(), over: Act::Nothing,
+            hwnd, monitor, g, close: false, apps: with_favorites(mine, CACHE.lock().unwrap().as_ref().map(|c| c.0.clone()).unwrap_or_else(|| installed())), icons: HashMap::new(), hits: Vec::new(), over: Act::Nothing,
             query: String::new(), selected: 0, armed: None, ask, found, keys: false, opened: std::time::Instant::now(),
             mine: Vec::new(), recent: Vec::new(), folders: Vec::new(), choices: Choices::load(),
         };
@@ -383,13 +417,14 @@ impl Menu {
         crate::anim::open(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         focus(hwnd);
+        prepare();
         Ok(menu)
     }
 
     /// Remplit la grille et les fichiers : tes épingles d'abord.
     unsafe fn arrange(&mut self, bar: &[(String, String)]) {
         let used = most_used(&self.apps);
-        let files = recent();
+        let files = CACHE.lock().unwrap().as_ref().map(|c| c.1.clone()).unwrap_or_else(|| recent());
         self.folders = top_folders(&files);
         let entry = |path: &String| -> Entry {
             self.apps.iter().chain(&used).find(|e| e.path == *path).cloned().unwrap_or_else(|| {
@@ -575,7 +610,7 @@ impl Menu {
 
     unsafe fn icon(&mut self, path: &str) -> Option<ID2D1Bitmap1> {
         if !self.icons.contains_key(path) {
-            let b = self.g.thumbnail(path, 96, !path.contains(":\\") || path.starts_with("shell:"));
+            let b = cached_pixels(path).and_then(|(w, h, data)| self.g.bitmap(w, h, &data));
             self.icons.insert(path.to_string(), b);
         }
         self.icons[path].clone()
@@ -611,10 +646,10 @@ impl Menu {
         // Apparition en cascade : chaque partie arrive un peu après la précédente.
         let age = self.opened.elapsed().as_secs_f32();
         let slide = |delay: f32| {
-            let t = ((age - delay) / 0.28).clamp(0.0, 1.0);
+            let t = ((age - delay * 0.35) / 0.16).clamp(0.0, 1.0);
             (1.0 - (1.0 - (1.0 - t).powi(3))) * 26.0
         };
-        let fade = |delay: f32| ((age - delay) / 0.2).clamp(0.0, 1.0);
+        let fade = |delay: f32| ((age - delay * 0.35) / 0.1).clamp(0.0, 1.0);
         if self.query.is_empty() {
             let (dy, a) = (slide(0.03), fade(0.03));
             g.text("Tes applis", rect(36.0, 84.0 + dy, 200.0, 24.0), 13.0, true, false, white(0.92 * a));

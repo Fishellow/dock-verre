@@ -147,6 +147,11 @@ impl Gfx {
     }
 
     /// Copie ce qu'il y a derrière la fenêtre. Vrai si cette zone a changé.
+    /// La fenêtre a été déplacée : coin haut-gauche par rapport à son écran.
+    pub fn moved(&mut self, x: i32, y: i32) {
+        self.origin = (x, y);
+    }
+
     pub unsafe fn grab(&mut self) -> bool {
         self.open_capture();
         let Some(dup) = self.dup.clone() else { return false };
@@ -285,39 +290,10 @@ impl Gfx {
 
     /// Icône d'une appli ou aperçu d'un fichier, tel que Windows le connaît.
     pub unsafe fn thumbnail(&self, path: &str, size: i32, icon_only: bool) -> Option<ID2D1Bitmap1> {
-        let item: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None).ok()?;
-        let flags = if icon_only { SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK } else { SIIGBF_BIGGERSIZEOK };
-        let hbm = item.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
-        let mut bm = BITMAP::default();
-        GetObjectW(hbm, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
-        let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h,
-                biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut data = vec![0u8; (w * h * 4) as usize];
-        let hdc = GetDC(None);
-        GetDIBits(hdc, hbm, 0, h as u32, Some(data.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
-        ReleaseDC(None, hdc);
-        let _ = DeleteObject(hbm);
-        if data.chunks(4).all(|p| p[3] == 0) {
-            data.chunks_mut(4).for_each(|p| p[3] = 255);
-        }
-        // Windows rend certaines icônes avec une transparence « droite » : sans ce calcul, liseré blanc en escalier.
-        if data.chunks(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
-            for p in data.chunks_mut(4) {
-                let a = p[3] as u32;
-                for c in &mut p[..3] {
-                    *c = ((*c as u32 * a + 127) / 255) as u8;
-                }
-            }
-        }
-        let props = bitmap_props(1.0, D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
-        self.dc.CreateBitmap(D2D_SIZE_U { width: w as u32, height: h as u32 }, Some(data.as_ptr() as *const _), w as u32 * 4, &props).ok()
+        let (w, h, data) = pixels(path, size, icon_only)?;
+        self.bitmap(w, h, &data)
     }
+
 
     /// Enregistre l'image affichée (contrôle visuel sans toucher à l'écran).
     pub unsafe fn save_png(&self, path: &str) -> Result<()> {
@@ -351,6 +327,41 @@ impl Gfx {
         }
         Ok(())
     }
+}
+
+/// Les points d'une icône ou d'un aperçu (largeur, hauteur, BGRA prémultiplié).
+pub unsafe fn pixels(path: &str, size: i32, icon_only: bool) -> Option<(u32, u32, Vec<u8>)> {
+    let item: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None).ok()?;
+    let flags = if icon_only { SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK } else { SIIGBF_BIGGERSIZEOK };
+    let hbm = item.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
+    let mut bm = BITMAP::default();
+    GetObjectW(hbm, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+    let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h,
+            biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut data = vec![0u8; (w * h * 4) as usize];
+    let hdc = GetDC(None);
+    GetDIBits(hdc, hbm, 0, h as u32, Some(data.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+    ReleaseDC(None, hdc);
+    let _ = DeleteObject(hbm);
+    if data.chunks(4).all(|p| p[3] == 0) {
+        data.chunks_mut(4).for_each(|p| p[3] = 255);
+    }
+    // Windows rend certaines icônes avec une transparence « droite » : sans ce calcul, liseré blanc en escalier.
+    if data.chunks(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+        for p in data.chunks_mut(4) {
+            let a = p[3] as u32;
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+    Some((w as u32, h as u32, data))
 }
 
 fn bitmap_props(scale: f32, options: D2D1_BITMAP_OPTIONS, alpha: D2D1_ALPHA_MODE) -> D2D1_BITMAP_PROPERTIES1 {

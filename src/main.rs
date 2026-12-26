@@ -9,6 +9,7 @@ mod popup;
 mod preview;
 mod glass;
 mod settings;
+mod wconf;
 mod start;
 mod tray;
 mod update;
@@ -43,7 +44,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const PANEL_W: f32 = 330.0;
 const ROW: f32 = 52.0;
 const ROWS: usize = 4;
-const PANEL_H: f32 = 118.0 + ROW * ROWS as f32;
+const TABS_H: f32 = 36.0;
+const PANEL_H: f32 = 118.0 + TABS_H + ROW * ROWS as f32;
+const TAB_NAMES: [&str; 3] = ["Télécharger", "Convertir", "Sans fond"];
+const FORMATS: [&str; 7] = ["mp4", "mp3", "wav", "gif", "png", "jpg", "webp"];
 /// Espace entre la barre et le bas de l'écran.
 const GAP: f32 = 6.0;
 /// Largeurs des cases de droite : icônes cachées, langue, réseau, son, heure, réglages.
@@ -169,7 +173,7 @@ enum Event {
     Up(f32, f32),
     Right(f32, f32),
     Wheel(f32, f32, i16),
-    Drop(Vec<String>),
+    Drop(f32, f32, Vec<String>),
     Quit,
     Reveal,
     Char(char),
@@ -225,8 +229,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     String::from_utf16_lossy(&buf[..len as usize])
                 })
                 .collect();
+            let mut at = POINT::default();
+            let _ = DragQueryPoint(drop, &mut at);
             DragFinish(drop);
-            push(h, Event::Drop(files));
+            push(h, Event::Drop(at.x as f32 / s, at.y as f32 / s, files));
         }
         WM_CLOSE | WM_ENDSESSION => push(h, Event::Quit),
         m if m == WM_APP + 2 => push(h, Event::Reveal),
@@ -445,6 +451,30 @@ unsafe fn pick_app() -> Option<String> {
     pick("Applications\0*.exe;*.lnk\0", "")
 }
 
+/// Plusieurs images à la fois, avec la fenêtre de Windows (rustyfiles ne sait pas renvoyer un choix).
+unsafe fn pick_images() -> Vec<PathBuf> {
+    let mut buf = vec![0u16; 32_768];
+    let filter = wide("Images\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0");
+    let mut o = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if !GetOpenFileNameW(&mut o).as_bool() {
+        return Vec::new();
+    }
+    // Un seul choix : le chemin. Plusieurs : le dossier puis les noms.
+    let parts: Vec<String> = buf.split(|&c| c == 0).take_while(|p| !p.is_empty()).map(String::from_utf16_lossy).collect();
+    match parts.len() {
+        0 => Vec::new(),
+        1 => vec![PathBuf::from(&parts[0])],
+        _ => parts[1..].iter().map(|n| PathBuf::from(&parts[0]).join(n)).collect(),
+    }
+}
+
 /// Choisit le fond animé (ou l'arrête) : le programme `fond` relit ce fichier tout seul.
 unsafe fn wallpaper(choose: bool) {
     let path = if choose {
@@ -612,6 +642,7 @@ enum Zone {
     Kind,
     Folder,
     File(usize),
+    Tab(usize),
     Nothing,
 }
 
@@ -632,6 +663,8 @@ struct Dock {
     glow: f32,
     open: f32,
     shelf_open: bool,
+    /// onglet « Sans fond » : la case prend toute la largeur
+    wide: bool,
     mouse: Option<(f32, f32)>,
     down: Option<(f32, f32, Zone)>,
     edge: Option<Instant>,
@@ -659,6 +692,9 @@ struct Shared {
     items: Vec<App>,
     jobs: dl::Jobs,
     audio: bool,
+    /// onglet du volet : télécharger, convertir, sans fond
+    mode: usize,
+    format: usize,
     time: (String, String),
     lang: &'static str,
 }
@@ -734,15 +770,20 @@ impl Dock {
     }
 
     fn paste_rect(&self) -> D2D_RECT_F {
-        rect(self.panel.r.left + 14.0, self.panel.r.top + 14.0, PANEL_W - 110.0, 40.0)
+        rect(self.panel.r.left + 14.0, self.panel.r.top + 14.0 + TABS_H, if self.wide { PANEL_W - 28.0 } else { PANEL_W - 110.0 }, 40.0)
     }
 
     fn kind_rect(&self) -> D2D_RECT_F {
-        rect(self.panel.r.right - 88.0, self.panel.r.top + 14.0, 74.0, 40.0)
+        rect(self.panel.r.right - 88.0, self.panel.r.top + 14.0 + TABS_H, 74.0, 40.0)
+    }
+
+    fn tab_rect(&self, i: usize) -> D2D_RECT_F {
+        let w = (PANEL_W - 28.0) / 3.0;
+        rect(self.panel.r.left + 14.0 + i as f32 * w, self.panel.r.top + 10.0, w, 28.0)
     }
 
     fn row_rect(&self, i: usize) -> D2D_RECT_F {
-        rect(self.panel.r.left + 10.0, self.panel.r.top + 66.0 + i as f32 * ROW, PANEL_W - 20.0, ROW - 4.0)
+        rect(self.panel.r.left + 10.0, self.panel.r.top + 66.0 + TABS_H + i as f32 * ROW, PANEL_W - 20.0, ROW - 4.0)
     }
 
     fn folder_rect(&self) -> D2D_RECT_F {
@@ -765,6 +806,9 @@ impl Dock {
             return (0..STATUS.len()).find(|&i| inside(self.cell(i), x, mid)).map(Zone::Status).unwrap_or(Zone::Nothing);
         }
         if self.shelf_open && inside(self.panel.r, x, y) {
+            if let Some(i) = (0..3).find(|&i| inside(self.tab_rect(i), x, y)) {
+                return Zone::Tab(i);
+            }
             if inside(self.paste_rect(), x, y) {
                 return Zone::Paste;
             }
@@ -1011,12 +1055,27 @@ impl Dock {
         let a = self.open;
         let over = self.over;
         let white = |v: f32| color(1.0, 1.0, 1.0, v * a);
+        for (i, name) in TAB_NAMES.iter().enumerate() {
+            let t = self.tab_rect(i);
+            if sh.mode == i || over == Zone::Tab(i) {
+                g.fill(t, 9.0, white(if sh.mode == i { 0.18 } else { 0.08 }));
+            }
+            g.text(name, t, 12.0, sh.mode == i, true, white(0.95));
+        }
         let p = self.paste_rect();
-        g.fill(p, 12.0, color(0.18, 0.48, 0.92, if over == Zone::Paste { 0.98 * a } else { 0.82 * a }));
-        g.text("Coller le lien et télécharger", p, 13.0, true, true, white(1.0));
-        let k = self.kind_rect();
-        g.fill(k, 12.0, white(if over == Zone::Kind { 0.2 } else { 0.11 }));
-        g.text(if sh.audio { "MP3" } else { "MP4" }, k, 13.0, true, true, white(0.96));
+        if sh.mode == 2 {
+            g.fill(p, 12.0, white(0.07));
+            g.stroke(p, 12.0, white(0.3 * a), 1.0);
+            g.text("Glisse ou choisis des images", p, 13.0, true, true, white(1.0));
+        } else {
+            g.fill(p, 12.0, color(0.18, 0.48, 0.92, if over == Zone::Paste { 0.98 * a } else { 0.82 * a }));
+            let label = if sh.mode == 0 { "Coller le lien et télécharger" } else { "Coller un lien à convertir" };
+            g.text(label, p, 13.0, true, true, white(1.0));
+            let k = self.kind_rect();
+            g.fill(k, 12.0, white(if over == Zone::Kind { 0.2 } else { 0.11 }));
+            let kind = if sh.mode == 1 { FORMATS[sh.format].to_uppercase() } else if sh.audio { "MP3".into() } else { "MP4".into() };
+            g.text(&kind, k, 13.0, true, true, white(0.96));
+        }
 
         let jobs = active_jobs(sh);
         for (i, j) in jobs.iter().enumerate() {
@@ -1047,8 +1106,9 @@ impl Dock {
             g.text("Glisse-le où tu veux", rect(r.left + 62.0, r.top + 24.0, 220.0, 18.0), 11.0, false, false, white(0.55));
         }
         if jobs.is_empty() && self.files.is_empty() {
-            let r = rect(self.panel.r.left, self.panel.r.top + 120.0, PANEL_W, 40.0);
-            g.text("Copie un lien, puis clique sur le bouton bleu.", r, 12.5, false, true, white(0.65));
+            let r = rect(self.panel.r.left, self.panel.r.top + 120.0 + TABS_H, PANEL_W, 40.0);
+            let hint = ["Copie un lien, puis clique sur le bouton bleu.", "Glisse un fichier ici, ou colle un lien.", "Le résultat apparaît ici."][sh.mode];
+            g.text(hint, r, 12.5, false, true, white(0.65));
         }
         let f = self.folder_rect();
         if over == Zone::Folder {
@@ -1137,7 +1197,7 @@ unsafe fn create(monitor: HMONITOR, class: &[u16]) -> windows::core::Result<Dock
     Ok(Dock {
         hwnd, monitor, area: m, hide: 0.0, slide: 0.0, target: 0.0, used: Instant::now(), widths: STATUS, count: 0, scale: s, size: (w as f32 / s, h as f32 / s),
         dock: empty(), status: empty(), panel: empty(), g,
-        icons: Vec::new(), hover: Vec::new(), over: Zone::Nothing, glow: 0.0, open: 0.0, shelf_open: false,
+        icons: Vec::new(), hover: Vec::new(), over: Zone::Nothing, glow: 0.0, open: 0.0, shelf_open: false, wide: false,
         mouse: None, down: None, edge: None, files: Vec::new(), hidden: false, dirty: true, animating: false, shaped: false,
         note: String::new(),
     })
@@ -1147,9 +1207,22 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |k: &str| args.iter().find_map(|a| a.strip_prefix(k).map(str::to_string));
     // Essai sans écran : télécharge puis quitte.
+    // Essai du convertisseur sans ouvrir la barre : --convertir=fichier --vers=mp3
+    if let Some(source) = std::env::args().find_map(|a| a.strip_prefix("--convertir=").map(str::to_string)) {
+        let format = FORMATS.iter().copied().find(|f| std::env::args().any(|a| a == format!("--vers={f}"))).unwrap_or("mp3");
+        let jobs: dl::Jobs = Default::default();
+        dl::convert(source.into(), format, jobs.clone());
+        while !jobs.lock().unwrap().iter().all(|j| j.done) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if let Some(j) = jobs.lock().unwrap().first() {
+            let _ = std::fs::write(std::env::temp_dir().join("convertir.log"), j.error.clone().unwrap_or_else(|| "ok".into()));
+        }
+        return;
+    }
     if let Some(url) = arg("--dl=") {
         let jobs: dl::Jobs = Default::default();
-        let _ = dl::start(url, args.iter().any(|a| a == "--audio"), jobs.clone()).join();
+        let _ = dl::start(url, if args.iter().any(|a| a == "--audio") { "mp3" } else { "mp4" }, jobs.clone()).join();
         let j = jobs.lock().unwrap()[0].clone();
         let _ = std::fs::write(home().join("essai.log"), format!("{} {:.0}% erreur={:?}\n", j.label, j.percent, j.error));
         return;
@@ -1157,6 +1230,10 @@ fn main() {
     // Secours : remet la barre Windows.
     if args.iter().any(|a| a == "--restore") {
         unsafe { old_bar(true) };
+        return;
+    }
+    // Lancé par la tâche d'ouverture de session : on respecte le réglage « au démarrage ».
+    if args.iter().any(|a| a == "--tache") && !load().startup {
         return;
     }
     if args.iter().any(|a| a == "--apres-maj") {
@@ -1219,7 +1296,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         config.reserve = false;
         config.autohide = false;
     }
-    let mut sh = Shared { config, running: HashSet::new(), front: String::new(), items: Vec::new(), jobs: Default::default(), audio: false, time: clock(), lang: language() };
+    let mut sh = Shared { config, running: HashSet::new(), front: String::new(), items: Vec::new(), jobs: Default::default(), audio: false, mode: 0, format: 0, time: clock(), lang: language() };
     let mut docks: Vec<Dock> = Vec::new();
     let mut failure = None;
     for m in monitors() {
@@ -1238,6 +1315,10 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
     sh.running = windows_by_exe().into_iter().map(|w| w.1).collect();
     for d in &mut docks {
         d.shelf_open = shelf;
+        if let Some(n) = std::env::args().find_map(|a| a.strip_prefix("--mode=").and_then(|n| n.parse::<usize>().ok())) {
+            sh.mode = n;
+            d.wide = n == 2;
+        }
         d.open = if shelf { 1.0 } else { 0.0 };
         d.reload(&sh.config, &sh.items);
         d.reload_files();
@@ -1276,6 +1357,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
     let (test_tray, test_right, test_preview) = (demo("--sous-menu"), demo("--clic-droit"), demo("--apercu"));
     tray::read_battery();
     tray::refresh();
+    start::prepare();
     if shot.is_none() {
         update::watch();
     }
@@ -1289,6 +1371,10 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
     }
     if std::env::args().any(|a| a == "--reglages") {
         panel = settings::Panel::open(docks[0].monitor, &class, &sh.config).ok();
+        if let (Some(p), Some(n)) = (panel.as_mut(), std::env::args().find_map(|a| a.strip_prefix("--onglet=").and_then(|n| n.parse().ok()))) {
+            p.tab = n;
+            p.selected = 4;
+        }
     }
     // Tant que ce délai court, la barre se laisse photographier et son verre est figé.
     let mut shown: Option<Instant> = None;
@@ -1429,8 +1515,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                     Event::Move(x, y) => {
                         p.over = p.hit(x, y);
                         if let Some(i) = p.drag {
-                            let column = if i < 4 { 24.0 } else { settings::RIGHT };
-                            let v = settings::slider_value(x, column);
+                            let v = settings::slider_value(x, p.columns[i]);
                             *[&mut sh.config.frost, &mut sh.config.tint, &mut sh.config.refraction, &mut sh.config.saturation, &mut sh.config.appear, &mut sh.config.hide_after, &mut sh.config.speed][i] = v;
                             for d in &mut docks {
                                 d.g.look = look_of(&sh.config);
@@ -1439,10 +1524,14 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                         }
                     }
                     Event::Leave => p.over = settings::Act::Nothing,
+                    Event::Char(c) => p.typed(c),
                     Event::Down(x, y) => {
                         if let settings::Act::Slider(i) = p.hit(x, y) {
                             p.drag = Some(i);
                             push(p.hwnd, Event::Move(x, y));
+                        }
+                        if p.hit(x, y) == settings::Act::Nothing {
+                            p.drag_window();
                         }
                     }
                     Event::Up(x, y) => {
@@ -1451,9 +1540,42 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                             continue;
                         }
                         use settings::{Act, Flag};
+                        if p.hit(x, y) != Act::City {
+                            p.keep_city();
+                        }
                         let c = &mut sh.config;
                         match p.hit(x, y) {
                             Act::Close => close = true,
+                            Act::Tab(n) => p.tab = n,
+                            Act::Select(n) => p.selected = n,
+                            Act::City => p.typing = true,
+                            Act::SizePreset(n) => {
+                                p.widgets.size[p.selected] = [65.0, 90.0, 120.0][n];
+                                wconf::save(&p.widgets);
+                            }
+                            Act::Back(n) => {
+                                p.widgets.back = [0.0, 45.0, 100.0][n];
+                                wconf::save(&p.widgets);
+                            }
+                            Act::DeskStyle(n) => {
+                                p.widgets.desk = n;
+                                p.widgets.compact = true;
+                                wconf::save(&p.widgets);
+                            }
+                            Act::Widget(n) => {
+                                let w = &mut p.widgets;
+                                match n {
+                                    0..=9 => w.show[n] = !w.show[n],
+                                    20..=29 => w.lock[n - 20] = !w.lock[n - 20],
+                                    10 => w.compact = !w.compact,
+                                    _ => w.icons = !w.icons,
+                                }
+                                wconf::save(w);
+                                // Les widgets ne tournent peut-être pas : on les lance (un seul à la fois).
+                                if let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("widgets.exe"))) {
+                                    let _ = std::process::Command::new(exe).spawn();
+                                }
+                            }
                             Act::Quit => quit = true,
                             Act::Wallpaper => wallpaper(true),
                             Act::WallpaperOff => wallpaper(false),
@@ -1504,6 +1626,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 }
                 if close {
                     if let Some(mut gone) = panel.take() {
+                        gone.keep_city();
                         gone.g.close_capture();
                         anim::close(gone.hwnd, Box::new(gone));
                     }
@@ -1586,14 +1709,35 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                         }
                         Zone::Paste => {
                             let url = clipboard();
-                            if dl::is_link(&url) {
+                            let format = match sh.mode {
+                                1 => FORMATS[sh.format],
+                                _ if sh.audio => "mp3",
+                                _ => "mp4",
+                            };
+                            if sh.mode == 2 {
+                                for f in pick_images() {
+                                    dl::cut_out(f, sh.jobs.clone());
+                                }
+                                d.shelf_open = true;
+                            } else if !["mp4", "mp3", "wav"].contains(&format) {
+                                d.note = "Un lien se convertit en MP4, MP3 ou WAV".into();
+                            } else if dl::is_link(&url) {
                                 d.note.clear();
-                                dl::start(url, sh.audio, sh.jobs.clone());
+                                dl::start(url, format, sh.jobs.clone());
                             } else {
                                 d.note = "Copie d'abord un lien (https://…)".into();
                             }
                         }
+                        Zone::Kind if sh.mode == 1 => sh.format = (sh.format + 1) % FORMATS.len(),
                         Zone::Kind => sh.audio = !sh.audio,
+                        Zone::Tab(i) => {
+                            sh.mode = i;
+                            d.wide = i == 2;
+                            d.note.clear();
+                            if i == 2 {
+                                dl::warm();
+                            }
+                        }
                         Zone::Folder => open(&dl::folder().to_string_lossy()),
                         Zone::File(i) => {
                             if let Some(f) = d.files.get(i) {
@@ -1646,9 +1790,22 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                     popup = popup::Popup::open(d.monitor, &class, anchor, popup::Kind::Menu(list)).ok().map(|p| (p, app));
                     d.mouse = None;
                 }
-                Event::Drop(files) => {
-                    for f in files {
-                        reload |= add_app(&mut sh.config, &f);
+                Event::Drop(x, y, files) => {
+                    let zone = d.zone(&sh, x, y);
+                    // Sur le volet ou son icône : on traite le fichier. Ailleurs sur la barre : on l'épingle.
+                    if zone == Zone::Shelf || (d.shelf_open && inside(d.panel.r, x, y)) {
+                        for f in files {
+                            match sh.mode {
+                                1 => dl::convert(f.into(), FORMATS[sh.format], sh.jobs.clone()),
+                                2 => dl::cut_out(f.into(), sh.jobs.clone()),
+                                _ => d.note = "Choisis « Convertir » ou « Sans fond » pour un fichier".into(),
+                            }
+                        }
+                        d.shelf_open = true;
+                    } else {
+                        for f in files {
+                            reload |= add_app(&mut sh.config, &f);
+                        }
                     }
                 }
                 Event::Quit => quit = true,

@@ -4,12 +4,24 @@ Une barre des tâches, un menu Démarrer et un aperçu des fenêtres en « verre
 
 ## Ce qu'il y a dedans
 
+- **Widgets** (`widgets.exe`) : heure, météo, musique, bureau rangé, notes, tâches, minuteur, calendrier, PC.
 - **Barre** : applis épinglées et ouvertes, icônes de Windows, heure, disparition automatique, réglages.
 - **Menu Démarrer** : applis les plus utilisées, dossiers, fichiers récents, recherche.
 - **Aperçu** : vignette de la fenêtre et boutons de musique.
 - **Courrier** (`courrier.exe`) : petit lecteur Gmail. Le mot de passe d'application est chiffré par Windows, sur ton PC.
 - **Fond animé** (`fond.exe`) : une vidéo en fond d'écran, avec mpv.
 - **Lecteur** (`lecteur/`) : une interface pour mpv.
+
+## Installer (Windows 11)
+
+1. Télécharge **[dock-verre-installer.exe](https://github.com/Fishellow/dock-verre/releases/latest/download/dock-verre-installer.exe)**.
+2. Double-clique dessus. Si Windows affiche « Windows a protégé votre ordinateur » : « Informations complémentaires » puis « Exécuter quand même ».
+3. Accepte, puis autorise la demande administrateur.
+
+Pour tout retirer et retrouver la barre Windows : Paramètres > Applications > dock-verre > Désinstaller.
+
+« Sans fond » (détourage d'images) demande en plus [Python](https://python.org) et `pip install "rembg[cpu]"` ; le modèle
+(BRIA RMBG 2.0, environ 1 Go, usage non commercial) se télécharge à la première image.
 
 ## Installer depuis le code
 
@@ -34,10 +46,6 @@ qu'une version signée par la clé de l'auteur. Pour les couper : un fichier `up
 
 Publier une version (il faut la clé privée) : change `version` dans `Cargo.toml`, lance `.\publier.ps1`,
 puis mets les fichiers de `publication\` dans une release GitHub `vX.Y.Z`.
-
-## Installer sans compiler
-
-Télécharge `dock-verre.exe` dans la dernière release, range-le dans un dossier à toi et lance-le.
 
 ## Licences
 

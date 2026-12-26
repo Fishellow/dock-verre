@@ -9,7 +9,7 @@ use std::process::Command;
 use std::time::Duration;
 
 const HIDDEN: u32 = 0x0800_0000;
-const SOURCE: &str = "https://github.com/Fishellow/dock-verre/releases/latest/download/version.txt";
+const SOURCE: &str = "https://github.com/Fishellow/dock-verre/releases/latest/download/installateur.txt";
 /// Partie publique de la clé de signature.
 const KEY: &str = "2febcab28726f4043e3255513ca4e8953884854ad2f3ce8bf9a105a322ca20b1";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -51,9 +51,15 @@ fn sha256(file: &Path) -> Option<String> {
     String::from_utf8_lossy(&out.stdout).lines().map(|l| l.replace(' ', "")).find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// Seule la version installée se met à jour (pas une copie compilée à la main).
+fn installed(dir: &Path) -> bool {
+    std::env::var("LOCALAPPDATA").is_ok_and(|l| dir == Path::new(&l).join("Programs\\dock-verre"))
+}
+
+/// Télécharge le nouvel installateur signé et le lance sans questions : tous les programmes suivent.
 fn check(exe: &Path) -> Option<()> {
     let dir = exe.parent()?;
-    if std::fs::read_to_string(dir.join("update.txt")).is_ok_and(|s| s.trim() == "non") {
+    if !installed(dir) || std::fs::read_to_string(dir.join("update.txt")).is_ok_and(|s| s.trim() == "non") {
         return None;
     }
     let manifest = String::from_utf8(curl(&["--url", SOURCE])?).ok()?;
@@ -62,21 +68,13 @@ fn check(exe: &Path) -> Option<()> {
     if !newer(version) || !url.starts_with("https://") {
         return None;
     }
-    let fresh = exe.with_extension("new");
+    let fresh = dir.join("mise-a-jour.exe");
     curl(&["-o", fresh.to_str()?, "--url", url])?;
     if !sha256(&fresh)?.eq_ignore_ascii_case(hash.trim()) {
         let _ = std::fs::remove_file(&fresh);
         return None;
     }
-    let old = exe.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    // Windows laisse renommer un programme en cours : on le pousse de côté.
-    std::fs::rename(exe, &old).ok()?;
-    if std::fs::rename(&fresh, exe).is_err() {
-        let _ = std::fs::rename(&old, exe);
-        return None;
-    }
-    READY.store(true, std::sync::atomic::Ordering::SeqCst);
+    Command::new(fresh).arg("--maj").creation_flags(HIDDEN).spawn().ok()?;
     Some(())
 }
 

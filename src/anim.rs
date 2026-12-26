@@ -5,7 +5,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const IN: f32 = 0.24;
+const IN: f32 = 0.18;
 const OUT: f32 = 0.11;
 const RISE: f32 = 26.0;
 
