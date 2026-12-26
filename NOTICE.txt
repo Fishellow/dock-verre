@@ -1,0 +1,2 @@
+Verre : formules et reglages repris du HyperGlass de rustyfiles (https://github.com/gelenmedya/rustyfiles), licence MIT.
+Modele optique d apres tomacco/amazing-glass, licence MIT, (c) 2026 Ivan Tomac.

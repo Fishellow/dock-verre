@@ -1,0 +1,257 @@
+//! Les icônes de Windows, lues dans sa barre (cachée) pour les montrer dans la nôtre.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[derive(Clone)]
+pub struct Icon {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// BGRA prémultiplié
+    pub pixels: Vec<u8>,
+}
+
+/// Vrai tant qu'on se sert de la barre Windows (invisible) : ne pas la recacher.
+pub static OPEN: AtomicBool = AtomicBool::new(false);
+/// Vrai quand la liste des icônes vient d'être relue.
+pub static FRESH: AtomicBool = AtomicBool::new(false);
+pub static ICONS: Mutex<Vec<Icon>> = Mutex::new(Vec::new());
+pub static BATTERY: Mutex<String> = Mutex::new(String::new());
+
+fn background(f: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        f();
+        CoUninitialize();
+    });
+}
+
+/// Les boutons de la barre Windows ou de son sous-menu.
+unsafe fn elements(window: HWND) -> windows::core::Result<Vec<IUIAutomationElement>> {
+    let ui: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+    let all = ui.ElementFromHandle(window)?.FindAll(TreeScope_Descendants, &ui.CreateTrueCondition()?)?;
+    (0..all.Length()?).map(|i| all.GetElement(i)).collect()
+}
+
+fn id(e: &IUIAutomationElement) -> String {
+    unsafe { e.CurrentAutomationId().map(|s| s.to_string()).unwrap_or_default() }
+}
+
+fn name(e: &IUIAutomationElement) -> String {
+    let full = unsafe { e.CurrentName().map(|s| s.to_string()).unwrap_or_default() };
+    full.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string()
+}
+
+unsafe fn bridge() -> windows::core::Result<HWND> {
+    let bar = FindWindowW(w!("Shell_TrayWnd"), None)?;
+    FindWindowExW(bar, None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
+}
+
+/// Le pourcentage de batterie affiché par une icône (souris…), s'il y en a une.
+pub fn read_battery() {
+    background(|| unsafe {
+        let Ok(found) = bridge().and_then(|b| elements(b)) else { return };
+        let text = found
+            .iter()
+            .filter(|e| id(e) == "NotifyItemIcon")
+            .map(name)
+            .find_map(|n| {
+                let before = n.split('%').next().filter(|_| n.contains('%'))?.trim_end().to_string();
+                let digits: String = before.chars().rev().take_while(char::is_ascii_digit).collect::<String>().chars().rev().collect();
+                (!digits.is_empty()).then(|| format!("{digits} %"))
+            })
+            .unwrap_or_default();
+        *BATTERY.lock().unwrap() = text;
+    });
+}
+
+/// Ouvre le sous-menu de Windows hors de l'écran, fait `f`, et rend la barre invisible à nouveau.
+unsafe fn with_overflow(keep_open: bool, f: impl FnOnce(HWND)) -> windows::core::Result<()> {
+    let front = GetForegroundWindow();
+    let bar = FindWindowW(w!("Shell_TrayWnd"), None)?;
+    let style = GetWindowLongW(bar, GWL_EXSTYLE);
+    SetWindowLongW(bar, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+    let _ = SetLayeredWindowAttributes(bar, COLORREF(0), 1, LWA_ALPHA);
+    let _ = ShowWindow(bar, SW_SHOWNA);
+    std::thread::sleep(Duration::from_millis(120));
+    let result = (|| {
+        let chevron = elements(bridge()?)?.into_iter().find(|e| id(e) == "SystemTrayIcon").ok_or_else(windows::core::Error::from_win32)?;
+        let button: IUIAutomationInvokePattern = chevron.GetCurrentPatternAs(UIA_InvokePatternId)?;
+        // Déjà créé mais caché : on le rend invisible avant qu'il apparaisse.
+        let ghost = FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None).ok().map(|m| {
+            let old = GetWindowLongW(m, GWL_EXSTYLE);
+            SetWindowLongW(m, GWL_EXSTYLE, old | WS_EX_LAYERED.0 as i32);
+            let _ = SetLayeredWindowAttributes(m, COLORREF(0), 1, LWA_ALPHA);
+            (m, old)
+        });
+        button.Invoke()?;
+        let start = Instant::now();
+        let menu = loop {
+            match FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None) {
+                Ok(m) if IsWindowVisible(m).as_bool() => break m,
+                _ if start.elapsed() > Duration::from_millis(800) => return Err(windows::core::Error::from_win32()),
+                _ => std::thread::sleep(Duration::from_millis(15)),
+            }
+        };
+        let _ = SetWindowPos(menu, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        std::thread::sleep(Duration::from_millis(150));
+        f(menu);
+        if !keep_open && IsWindowVisible(menu).as_bool() {
+            let _ = button.Invoke();
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        if let Some((m, old)) = ghost {
+            SetWindowLongW(m, GWL_EXSTYLE, old);
+        }
+        Ok(())
+    })();
+    let _ = ShowWindow(bar, SW_HIDE);
+    SetWindowLongW(bar, GWL_EXSTYLE, style);
+    if !keep_open && !front.0.is_null() {
+        let _ = SetForegroundWindow(front);
+    }
+    result
+}
+
+/// Photographie la fenêtre : (largeur, hauteur, pixels BGRA).
+unsafe fn photo(window: HWND) -> Option<(i32, i32, Vec<u8>)> {
+    let mut r = RECT::default();
+    GetWindowRect(window, &mut r).ok()?;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let screen = GetDC(None);
+    let dc = CreateCompatibleDC(screen);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    let old = SelectObject(dc, bitmap);
+    let ok = PrintWindow(window, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+    let pixels = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+    SelectObject(dc, old);
+    let _ = DeleteObject(bitmap);
+    let _ = DeleteDC(dc);
+    ReleaseDC(None, screen);
+    ok.then_some((w, h, pixels))
+}
+
+/// Découpe une icône et rend transparent le fond uni autour.
+fn cut(shot: &[u8], width: i32, height: i32, area: RECT) -> (u32, u32, Vec<u8>) {
+    let (w, h) = (area.right - area.left, area.bottom - area.top);
+    // L'icône occupe le milieu de sa case.
+    let side = (w.min(h) * 6 / 10).max(1);
+    let (x0, y0) = (area.left + (w - side) / 2, area.top + (h - side) / 2);
+    let at = |x: i32, y: i32| -> [u8; 3] {
+        let i = ((y.clamp(0, height - 1) * width + x.clamp(0, width - 1)) * 4) as usize;
+        [shot[i], shot[i + 1], shot[i + 2]]
+    };
+    let ground = at(area.left + 3, area.top + h / 2);
+    let mut out = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let p = at(x0 + x, y0 + y);
+            let far = (0..3).map(|k| (p[k] as i32 - ground[k] as i32).abs()).max().unwrap_or(0);
+            let alpha = ((far as f32 - 9.0) / 36.0).clamp(0.0, 1.0);
+            // Retire la part de fond mélangée dans les bords.
+            for k in 0..3 {
+                out.push((p[k] as f32 - ground[k] as f32 * (1.0 - alpha)).clamp(0.0, 255.0 * alpha) as u8);
+            }
+            out.push((alpha * 255.0) as u8);
+        }
+    }
+    (side as u32, side as u32, out)
+}
+
+pub fn refresh() {
+    if OPEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    background(|| unsafe {
+        let _ = with_overflow(false, |menu| {
+            let mut origin = RECT::default();
+            let _ = GetWindowRect(menu, &mut origin);
+            let Some((w, h, shot)) = photo(menu) else { return };
+            let Ok(found) = elements(menu) else { return };
+            let icons: Vec<Icon> = found
+                .iter()
+                .filter(|e| id(e) == "NotifyItemIcon")
+                .filter_map(|e| {
+                    let r = e.CurrentBoundingRectangle().ok()?;
+                    let area = RECT { left: r.left - origin.left, top: r.top - origin.top, right: r.right - origin.left, bottom: r.bottom - origin.top };
+                    let (width, height, pixels) = cut(&shot, w, h, area);
+                    Some(Icon { name: name(e), width, height, pixels })
+                })
+                .collect();
+            if !icons.is_empty() {
+                *ICONS.lock().unwrap() = icons;
+                FRESH.store(true, Ordering::SeqCst);
+            }
+        });
+        OPEN.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Transmet ton clic à l'icône : le sous-menu (hors écran) est amené pile sous la souris.
+pub fn press(wanted: String, right: bool) {
+    if OPEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    background(move || unsafe {
+        let front = GetForegroundWindow();
+        let mut mouse = POINT::default();
+        let _ = GetCursorPos(&mut mouse);
+        let _ = with_overflow(true, |menu| {
+            let Some(e) = elements(menu).ok().and_then(|v| v.into_iter().find(|e| name(e) == wanted)) else { return };
+            let (Ok(r), mut origin) = (e.CurrentBoundingRectangle(), RECT::default()) else { return };
+            let _ = GetWindowRect(menu, &mut origin);
+            let style = GetWindowLongW(menu, GWL_EXSTYLE);
+            SetWindowLongW(menu, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as i32);
+            let _ = SetLayeredWindowAttributes(menu, COLORREF(0), 1, LWA_ALPHA);
+            let x = origin.left + mouse.x - (r.left + r.right) / 2;
+            let y = origin.top + mouse.y - (r.top + r.bottom) / 2;
+            let _ = SetWindowPos(menu, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE);
+            std::thread::sleep(Duration::from_millis(60));
+            let (down, up) = if right { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
+            let click = |flags| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } } };
+            SendInput(&[click(down), click(up)], std::mem::size_of::<INPUT>() as i32);
+            if right {
+                // Le menu de l'icône doit rester : on ne range le sous-menu qu'une fois ce menu fermé.
+                // Entre-temps il laisse passer la souris.
+                SetWindowLongW(menu, GWL_EXSTYLE, style | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32);
+                std::thread::sleep(Duration::from_millis(400));
+                let owner = GetForegroundWindow();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(60) {
+                    let classic = FindWindowW(w!("#32768"), None).is_ok_and(|m| IsWindowVisible(m).as_bool());
+                    let own = owner != menu && owner != front && !owner.0.is_null() && IsWindowVisible(owner).as_bool() && GetForegroundWindow() == owner;
+                    if !classic && !own {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let _ = SetWindowPos(menu, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowLongW(menu, GWL_EXSTYLE, style);
+        });
+        OPEN.store(false, Ordering::SeqCst);
+    });
+}

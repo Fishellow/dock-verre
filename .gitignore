@@ -1,0 +1,10 @@
+/target/
+/app/
+/publication/
+dock.json
+menu.txt
+update.txt
+*.bin
+*.log
+*.exe
+.env
