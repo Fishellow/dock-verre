@@ -16,11 +16,41 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// mpv rangé à côté du programme, sinon dans le dossier du projet, sinon celui du PATH.
-fn mpv() -> PathBuf {
+/// mpv à côté du programme, là où les installateurs le rangent, ou dans le PATH.
+fn mpv() -> Option<PathBuf> {
+    let var = |v: &str| std::env::var(v).unwrap_or_default();
     let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("mpv.exe")));
-    let project = std::env::var("USERPROFILE").ok().map(|u| PathBuf::from(u).join("Desktop\\claude code\\mpv\\app\\mpv.exe"));
-    near.into_iter().chain(project).find(|p| p.is_file()).unwrap_or_else(|| "mpv.exe".into())
+    let known = [
+        (var("USERPROFILE"), "Desktop\\claude code\\mpv\\app\\mpv.exe"),
+        (var("ProgramFiles"), "MPV Player\\mpv.exe"),
+        (var("ProgramFiles"), "mpv\\mpv.exe"),
+        (var("LOCALAPPDATA"), "Programs\\mpv\\mpv.exe"),
+        (var("LOCALAPPDATA"), "Microsoft\\WinGet\\Links\\mpv.exe"),
+        (var("USERPROFILE"), "scoop\\apps\\mpv\\current\\mpv.exe"),
+    ];
+    let path = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("mpv.exe")).collect::<Vec<_>>()).unwrap_or_default();
+    near.into_iter().chain(known.into_iter().map(|(root, rest)| PathBuf::from(root).join(rest))).chain(path).find(|p| p.is_file())
+}
+
+/// Sans lecteur vidéo il n'y a pas de fond animé : on propose de l'installer.
+unsafe fn need_mpv() -> bool {
+    if mpv().is_some() {
+        return true;
+    }
+    let oui = MessageBoxW(
+        HWND::default(),
+        w!("Il manque mpv, le lecteur gratuit qui affiche le fond animé.\n\nL'installer maintenant ? (Windows demandera une autorisation)"),
+        w!("dock-verre"),
+        MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND,
+    );
+    if oui == IDYES {
+        // fenêtre visible : on voit le téléchargement avancer
+        let _ = Command::new("winget.exe").args(["install", "-e", "--id", "shinchiro.mpv", "--accept-source-agreements", "--accept-package-agreements"]).status();
+        if mpv().is_none() {
+            MessageBoxW(HWND::default(), w!("mpv n'a pas pu être installé. Télécharge-le sur mpv.io puis choisis à nouveau le fond."), w!("dock-verre"), MB_OK | MB_SETFOREGROUND);
+        }
+    }
+    mpv().is_some()
 }
 
 struct Screen {
@@ -120,7 +150,7 @@ unsafe fn start(job: HANDLE, path: &str) -> Vec<Screen> {
         let _ = SetLayeredWindowAttributes(host, COLORREF(0), 255, LWA_ALPHA);
         let _ = SetWindowPos(host, behind, corner[0].x, corner[0].y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let pipe = format!("\\\\.\\pipe\\fondverre-{}-{n}", std::process::id());
-        let child = Command::new(mpv())
+        let child = Command::new(mpv().unwrap_or_else(|| "mpv.exe".into()))
             .arg(format!("--wid={}", host.0 as usize))
             .arg(format!("--input-ipc-server={pipe}"))
             .args([
@@ -214,6 +244,9 @@ fn main() {
             job, JobObjectExtendedLimitInformation, &limits as *const _ as *const _,
             std::mem::size_of_val(&limits) as u32,
         );
+        if !need_mpv() {
+            return;
+        }
         startup(true);
         let mut seen = stamp();
         let mut screens = start(job, &video());
