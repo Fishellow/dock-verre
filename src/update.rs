@@ -29,14 +29,15 @@ fn sha256(file: &Path) -> Option<String> {
 fn check(exe: &Path) -> Option<()> {
     let dir = exe.parent()?;
     let source = std::fs::read_to_string(dir.join("update.txt")).ok()?;
-    let manifest = String::from_utf8(curl(&[source.trim()])?).ok()?;
+    let manifest = String::from_utf8(curl(&["--url", source.trim()])?).ok()?;
     let mut fields = manifest.trim().split(';');
     let (version, url, hash) = (fields.next()?, fields.next()?, fields.next()?);
-    if !newer(version) {
+    // Une adresse qui n'est pas en https pourrait être lue par curl comme une option.
+    if !newer(version) || !url.starts_with("https://") {
         return None;
     }
     let fresh = exe.with_extension("new");
-    curl(&["-o", fresh.to_str()?, url])?;
+    curl(&["-o", fresh.to_str()?, "--url", url])?;
     if !sha256(&fresh)?.eq_ignore_ascii_case(hash.trim()) {
         let _ = std::fs::remove_file(&fresh);
         return None;
