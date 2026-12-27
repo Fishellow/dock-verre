@@ -52,8 +52,8 @@ const TAB_NAMES: [&str; 3] = ["Télécharger", "Convertir", "Sans fond"];
 const FORMATS: [&str; 7] = ["mp4", "mp3", "wav", "gif", "png", "jpg", "webp"];
 /// Espace entre la barre et le bas de l'écran.
 const GAP: f32 = 6.0;
-/// Largeurs des cases de droite : icônes cachées, langue, réseau, son, heure, réglages.
-const STATUS: [f32; 7] = [28.0, 58.0, 36.0, 30.0, 30.0, 82.0, 32.0];
+/// Largeurs des cases de droite : icônes cachées, souris, casque, langue, réseau, son, heure, réglages.
+const STATUS: [f32; 8] = [28.0, 58.0, 58.0, 36.0, 30.0, 30.0, 82.0, 32.0];
 
 #[derive(Serialize, Deserialize, Clone)]
 struct App {
@@ -134,7 +134,7 @@ fn look_of(c: &Config) -> glass::Look {
 }
 
 /// Largeurs des cases de droite, nulles quand l'élément est masqué.
-fn status_widths(c: &Config) -> [f32; 7] {
+fn status_widths(c: &Config) -> [f32; 8] {
     let mut w = STATUS;
     if !c.tray {
         w[0] = 0.0;
@@ -142,11 +142,14 @@ fn status_widths(c: &Config) -> [f32; 7] {
     if tray::BATTERY.lock().unwrap().is_empty() {
         w[1] = 0.0;
     }
-    if !c.lang {
+    if tray::HEADSET.lock().unwrap().is_empty() {
         w[2] = 0.0;
     }
+    if !c.lang {
+        w[3] = 0.0;
+    }
     if !c.clock {
-        w[5] = 0.0;
+        w[6] = 0.0;
     }
     w
 }
@@ -646,7 +649,7 @@ enum Zone {
     Search,
     App(usize),
     Shelf,
-    /// 0 icônes cachées, 1 langue, 2 réseau, 3 son, 4 heure, 5 réglages
+    /// 0 icônes cachées, 1 souris, 2 casque, 3 langue, 4 réseau, 5 son, 6 heure, 7 réglages
     Status(usize),
     Paste,
     Kind,
@@ -691,7 +694,7 @@ struct Dock {
     slide: f32,
     target: f32,
     used: Instant,
-    widths: [f32; 7],
+    widths: [f32; 8],
     count: usize,
     /// 1 = taille normale, moins quand la barre ne tient pas sur l'écran
     fit: f32,
@@ -1033,18 +1036,19 @@ impl Dock {
             }
             match i {
                 0 => g.glyph("\u{E70E}", r, 11.0, white(0.9)),
-                // Batterie de la souris (ou autre périphérique)
-                1 => {
-                    g.glyph("\u{E962}", rect(r.left + 3.0, r.top, 16.0, r.bottom - r.top), 12.0, white(0.92));
-                    g.text(&tray::BATTERY.lock().unwrap(), rect(r.left + 19.0, r.top, 38.0, r.bottom - r.top), 11.0, false, true, white(0.92));
+                // Batterie de la souris (ou autre périphérique), puis du casque
+                1 | 2 => {
+                    let (glyph, level) = if i == 1 { ("\u{E962}", &tray::BATTERY) } else { ("\u{E7F6}", &tray::HEADSET) };
+                    g.glyph(glyph, rect(r.left + 3.0, r.top, 16.0, r.bottom - r.top), 12.0, white(0.92));
+                    g.text(&level.lock().unwrap(), rect(r.left + 19.0, r.top, 38.0, r.bottom - r.top), 11.0, false, true, white(0.92));
                 }
-                2 => g.text(sh.lang, r, 11.5, false, true, white(0.92)),
-                3 => g.glyph("\u{E701}", r, 14.0, white(0.92)),
-                4 => g.glyph("\u{E767}", r, 14.0, white(0.92)),
-                5 => {
+                3 => g.text(sh.lang, r, 11.5, false, true, white(0.92)),
+                4 => g.glyph("\u{E701}", r, 14.0, white(0.92)),
+                5 => g.glyph("\u{E767}", r, 14.0, white(0.92)),
+                6 => {
                     let mid = (r.top + r.bottom) / 2.0;
-                    g.text(&sh.time.0, rect(r.left, mid - 15.0, STATUS[5], 16.0), 12.0, false, true, white(0.96));
-                    g.text(&sh.time.1, rect(r.left, mid - 1.0, STATUS[5], 16.0), 11.0, false, true, white(0.8));
+                    g.text(&sh.time.0, rect(r.left, mid - 15.0, STATUS[6], 16.0), 12.0, false, true, white(0.96));
+                    g.text(&sh.time.1, rect(r.left, mid - 1.0, STATUS[6], 16.0), 11.0, false, true, white(0.8));
                 }
                 _ => g.glyph("\u{E713}", r, 14.0, white(0.92)),
             }
@@ -1057,7 +1061,7 @@ impl Dock {
             Zone::App(i) => sh.items.get(i).map(|a| (a.name.as_str(), self.slot(c, i + 2))),
             Zone::Shelf => Some(("Télécharger un lien", self.slot(c, self.count + 2))),
             Zone::Status(i) => Some((
-                ["Icônes cachées", "Batterie de la souris", "Clavier", "Réseau", "Volume", "Calendrier et notifications", "Réglages"][i],
+                ["Icônes cachées", "Batterie de la souris", "Batterie du casque", "Clavier", "Réseau", "Volume", "Calendrier et notifications", "Réglages"][i],
                 self.cell(i),
             )),
             _ => None,
@@ -1405,7 +1409,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
     let mut shown_for: Option<(usize, usize)> = None;
     let mut left_at: Option<Instant> = None;
     let mut battery_read = Instant::now();
-    let mut shown_battery = String::new();
+    let mut shown_battery = (String::new(), String::new());
     if shot.is_none() {
         winkey::install(docks[0].hwnd);
     }
@@ -1464,7 +1468,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 EVENTS.with(|q| q.borrow_mut().insert(0, (d.hwnd.0 as isize, Event::Down(r.left + 2.0, r.top + 2.0))));
             }
             if test_mixer {
-                let r = d.cell(4);
+                let r = d.cell(5);
                 push(d.hwnd, Event::Right(r.left + 2.0, r.top + 2.0));
             }
             if test_right || test_preview {
@@ -1764,13 +1768,13 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 Event::Leave => d.mouse = None,
                 Event::Down(x, y) => d.down = Some((x, y, d.zone(&sh, x, y))),
                 Event::Wheel(x, y, delta) => {
-                    if d.zone(&sh, x, y) == Zone::Status(4) {
+                    if d.zone(&sh, x, y) == Zone::Status(5) {
                         keys(&[if delta > 0 { VK_VOLUME_UP } else { VK_VOLUME_DOWN }]);
                     }
                 }
                 // Clic droit sur le son : le mélangeur aussi.
-                Event::Right(x, y) if d.zone(&sh, x, y) == Zone::Status(4) => {
-                    d.down = Some((x, y, Zone::Status(4)));
+                Event::Right(x, y) if d.zone(&sh, x, y) == Zone::Status(5) => {
+                    d.down = Some((x, y, Zone::Status(5)));
                     push(hwnd, Event::Up(x, y));
                 }
                 Event::Up(x, y) => {
@@ -1806,18 +1810,18 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                                 tray::refresh();
                             }
                         }
-                        Zone::Status(1) => tray::read_battery(),
-                        Zone::Status(2) => keys(&[VK_LWIN, VK_SPACE]),
-                        Zone::Status(3) => keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]),
+                        Zone::Status(1) | Zone::Status(2) => tray::read_battery(),
+                        Zone::Status(3) => keys(&[VK_LWIN, VK_SPACE]),
+                        Zone::Status(4) => keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]),
                         // Le mélangeur de volume de la barre.
-                        Zone::Status(4) => {
+                        Zone::Status(5) => {
                             if popup.is_none() && popup_closed.elapsed() > Duration::from_millis(250) {
-                                let anchor = d.above(d.cell(4), sh.config.size);
+                                let anchor = d.above(d.cell(5), sh.config.size);
                                 d.g.close_capture();
                                 popup = popup::Popup::open(d.monitor, &class, anchor, popup::Kind::Mixer(mixer::Mixer::new())).ok().map(|p| (p, None));
                             }
                         }
-                        Zone::Status(5) => keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
+                        Zone::Status(6) => keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
                         Zone::Status(_) => {
                             if panel.is_none() {
                                 d.g.close_capture();
@@ -2094,7 +2098,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
             }
         }
         // La batterie vient d'être lue ou a changé : on refait la place et on redessine.
-        let level = tray::BATTERY.lock().unwrap().clone();
+        let level = (tray::BATTERY.lock().unwrap().clone(), tray::HEADSET.lock().unwrap().clone());
         if level != shown_battery {
             shown_battery = level;
             for d in &mut docks {

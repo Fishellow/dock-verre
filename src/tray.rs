@@ -26,6 +26,7 @@ pub static OPEN: AtomicBool = AtomicBool::new(false);
 pub static FRESH: AtomicBool = AtomicBool::new(false);
 pub static ICONS: Mutex<Vec<Icon>> = Mutex::new(Vec::new());
 pub static BATTERY: Mutex<String> = Mutex::new(String::new());
+pub static HEADSET: Mutex<String> = Mutex::new(String::new());
 
 fn background(f: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || unsafe {
@@ -56,21 +57,32 @@ unsafe fn bridge() -> windows::core::Result<HWND> {
     FindWindowExW(bar, None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
 }
 
-/// Le pourcentage de batterie affiché par une icône (souris…), s'il y en a une.
+/// Le pourcentage écrit dans le nom d'une icône : « Souris — 90 % » donne « 90 % ».
+fn percent(name: &str) -> Option<String> {
+    let before = name.split_once('%')?.0.trim_end();
+    let digits = &before[before.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
+    (!digits.is_empty()).then(|| format!("{digits} %"))
+}
+
+fn is_headset(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["casque", "écouteur", "headset", "headphone", "earbud"].iter().any(|k| name.contains(k))
+}
+
+/// (souris ou autre périphérique, casque) : vide quand aucune icône ne donne le niveau.
+fn levels(names: &[String]) -> (String, String) {
+    let find = |headset: bool| names.iter().filter(|n| is_headset(n) == headset).find_map(|n| percent(n)).unwrap_or_default();
+    (find(false), find(true))
+}
+
+/// Les pourcentages de batterie affichés par les icônes (souris, casque…), s'il y en a.
 pub fn read_battery() {
     background(|| unsafe {
         let Ok(found) = bridge().and_then(|b| elements(b)) else { return };
-        let text = found
-            .iter()
-            .filter(|e| id(e) == "NotifyItemIcon")
-            .map(name)
-            .find_map(|n| {
-                let before = n.split('%').next().filter(|_| n.contains('%'))?.trim_end().to_string();
-                let digits: String = before.chars().rev().take_while(char::is_ascii_digit).collect::<String>().chars().rev().collect();
-                (!digits.is_empty()).then(|| format!("{digits} %"))
-            })
-            .unwrap_or_default();
-        *BATTERY.lock().unwrap() = text;
+        let names: Vec<String> = found.iter().filter(|e| id(e) == "NotifyItemIcon").map(name).collect();
+        let (mouse, headset) = levels(&names);
+        *BATTERY.lock().unwrap() = mouse;
+        *HEADSET.lock().unwrap() = headset;
     });
 }
 
@@ -304,5 +316,28 @@ mod decoupe {
     fn une_icone_normale_garde_sa_taille() {
         let area = RECT { left: 0, top: 0, right: 40, bottom: 40 };
         assert_eq!(cut(&cell(12, 12, 16), 40, 40, area).0, 24);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::levels;
+
+    fn read(names: &[&str]) -> (String, String) {
+        levels(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn souris_et_casque_ne_se_melangent_pas() {
+        let both = ("90 %".to_string(), "59 %".to_string());
+        assert_eq!(read(&["Casque PRO X — 59 %", "Souris Scyrox — 90 %"]), both);
+        assert_eq!(read(&["Souris Scyrox — 90 %", "Casque PRO X — 59 %, en charge"]), both);
+    }
+
+    #[test]
+    fn un_casque_eteint_ne_montre_rien() {
+        assert_eq!(read(&["Casque PRO X — éteint ou hors de portée", "Souris Scyrox — 90 %"]), ("90 %".into(), String::new()));
+        assert_eq!(read(&["Son", "100 % de rien"]), ("100 %".into(), String::new()));
+        assert_eq!(read(&["Réseau", "%"]), (String::new(), String::new()));
     }
 }

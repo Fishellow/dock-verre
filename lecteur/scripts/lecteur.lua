@@ -8,6 +8,8 @@ local FFMPEG = utils.file_info(CHOCO) and CHOCO or "ffmpeg"
 local BARS = 96
 local ov = mp.create_osd_overlay("ass-events")
 local hits, peaks = {}, nil
+-- Interface cachée pendant la lecture (bouton œil ou touche H) ; hint : rappel à afficher, puis son heure.
+local masked, hint = false, nil
 local drag, moved, mouse = nil, mp.get_time(), { x = -1, y = -1 }
 
 -- Couleurs ASS : bleu, vert, rouge
@@ -74,8 +76,8 @@ local function draw()
 
     -- Vidéo : les commandes s'effacent quand on ne bouge plus.
     local idle = mp.get_time() - moved
-    local show = (audio or paused or drag) and 1 or math.max(0, math.min(1, (2.4 - idle) / 0.35))
-    mp.set_property("cursor-autohide", show > 0 and "no" or "always")
+    local show = (audio or paused or drag) and 1 or masked and 0 or math.max(0, math.min(1, (2.4 - idle) / 0.35))
+    mp.set_property("cursor-autohide", show > 0 and "no" or masked and "1000" or "always")
 
     local ph = 84 * s
     local px, py, pw = 16 * s, H - ph - 14 * s + (1 - show) * 16 * s, W - 32 * s
@@ -152,8 +154,16 @@ local function draw()
         box(fx - q, cy - q, 2 * q, 2 * q, q, WHITE, (over(fx - q, cy - q, 2 * q, 2 * q) and 0.2 or 0) * show)
         icon(fx, cy, mp.get_property_bool("fullscreen") and "\238\156\191" or "\238\157\128", 15 * s, WHITE, show)
         hit(fx - q, cy - q, 2 * q, 2 * q, { kind = "full" })
-        local vw = 96 * s
-        local vx = fx - q - vw - 16 * s
+        local ex = fx
+        if not audio then
+            ex = fx - 40 * s
+            local hot = over(ex - q, cy - q, 2 * q, 2 * q)
+            box(ex - q, cy - q, 2 * q, 2 * q, q, masked and ACCENT or WHITE, (masked and 0.9 or hot and 0.2 or 0) * show)
+            icon(ex, cy, "\238\180\154", 16 * s, masked and INK or WHITE, show) -- œil barré
+            hit(ex - q, cy - q, 2 * q, 2 * q, { kind = "mask" })
+        end
+        local vw = (pw < 470 * s and 60 or 96) * s
+        local vx = ex - q - vw - 16 * s
         local level = muted and 0 or math.min(1, volume / 100)
         box(vx, cy - 2 * s, vw, 4 * s, 2 * s, WHITE, 0.22 * show)
         box(vx, cy - 2 * s, math.max(4 * s, vw * level), 4 * s, 2 * s, WHITE, 0.95 * show)
@@ -162,6 +172,18 @@ local function draw()
         local mx = vx - 22 * s
         icon(mx, cy, level == 0 and "\238\157\143" or "\238\157\167", 16 * s, WHITE, show)
         hit(mx - q, cy - q, 2 * q, 2 * q, { kind = "mute" })
+    end
+
+    -- Au moment où tout disparaît : comment le faire revenir.
+    if masked and show == 0 and hint then
+        if hint == true then hint = mp.get_time() end
+        local a = math.min(1, (hint + 2.5 - mp.get_time()) / 0.4)
+        if a > 0 then
+            box(W / 2 - 150 * s, H - 58 * s, 300 * s, 34 * s, 17 * s, PANEL, 0.82 * a)
+            text(W / 2, H - 41 * s, "Interface cachée  \194\183  pause ou H pour la revoir", 13 * s, WHITE, 0.95 * a)
+        else
+            hint = nil
+        end
     end
 
     ov.data = table.concat(ass, "\n")
@@ -179,6 +201,23 @@ local function slide(act)
     end
 end
 
+-- Lecture / pause ; à la fin du fichier, on reprend depuis le début.
+local function toggle()
+    if mp.get_property_bool("eof-reached") then
+        mp.commandv("seek", 0, "absolute+exact")
+        mp.set_property_bool("pause", false)
+    else
+        mp.command("cycle pause")
+    end
+end
+
+local function mask()
+    masked = not masked
+    hint = masked or nil
+    moved = mp.get_time()
+    draw()
+end
+
 local function press(e)
     if e.event == "up" then drag = nil draw() return end
     if e.event ~= "down" then return end
@@ -189,8 +228,9 @@ local function press(e)
         local h = hits[i]
         if over(h.x, h.y, h.w, h.h) then
             local a = h.act
-            if a.kind == "pause" then mp.command("cycle pause")
+            if a.kind == "pause" then toggle()
             elseif a.kind == "full" then mp.command("cycle fullscreen")
+            elseif a.kind == "mask" then mask()
             elseif a.kind == "mute" then mp.command("cycle mute")
             elseif a.kind == "jump" then mp.commandv("seek", a.by, "relative")
             else drag = a slide(a) end
@@ -199,13 +239,16 @@ local function press(e)
         end
     end
     -- ailleurs sur une vidéo : lecture / pause
-    if not is_audio() then mp.command("cycle pause") end
+    if not is_audio() then toggle() end
 end
 
 mp.add_forced_key_binding("MBTN_LEFT", "lecteur-clic", press, { complex = true })
 mp.add_forced_key_binding("MBTN_LEFT_DBL", "lecteur-double", function() mp.command("cycle fullscreen") end)
 mp.add_forced_key_binding("WHEEL_UP", "lecteur-plus", function() mp.command("add volume 5") moved = mp.get_time() end)
 mp.add_forced_key_binding("WHEEL_DOWN", "lecteur-moins", function() mp.command("add volume -5") moved = mp.get_time() end)
+mp.add_forced_key_binding("SPACE", "lecteur-espace", toggle)
+mp.add_forced_key_binding("h", "lecteur-cacher", mask)
+mp.add_forced_key_binding("H", "lecteur-cacher-maj", mask)
 mp.add_forced_key_binding("ESC", "lecteur-echap", function()
     if mp.get_property_bool("fullscreen") then mp.set_property_bool("fullscreen", false) else mp.command("quit") end
 end)
