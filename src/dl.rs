@@ -11,9 +11,68 @@ pub struct Job {
     pub percent: f32,
     pub done: bool,
     pub error: Option<String>,
+    /// arrêté par l'utilisateur : la ligne disparaît et les morceaux sont effacés
+    pub cancelled: bool,
+    /// processus qui travaille pour cette ligne (0 : aucun)
+    pid: u32,
 }
 
 pub type Jobs = Arc<Mutex<Vec<Job>>>;
+
+/// La croix d'une ligne : arrête le travail en cours, ou retire une erreur.
+pub fn cancel(jobs: &Jobs, index: usize) {
+    let pid = {
+        let mut j = jobs.lock().unwrap();
+        let Some(job) = j.get_mut(index) else { return };
+        job.cancelled = true;
+        job.error = None;
+        job.pid
+    };
+    kill(pid);
+}
+
+/// Arrête le processus et ceux qu'il a lancés (yt-dlp fait travailler ffmpeg).
+fn kill(pid: u32) {
+    if pid != 0 {
+        let _ = Command::new("taskkill.exe").args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags(0x0800_0000).status();
+    }
+}
+
+/// Note le processus d'une ligne ; s'il a été annulé entre-temps, on l'arrête tout de suite.
+fn running(jobs: &Jobs, index: usize, pid: u32) {
+    let cancelled = {
+        let mut j = jobs.lock().unwrap();
+        j[index].pid = pid;
+        j[index].cancelled
+    };
+    if cancelled {
+        kill(pid);
+    }
+}
+
+/// Après une annulation : attend la fin du processus, marque la ligne finie.
+fn stopped(jobs: &Jobs, index: usize) -> bool {
+    let mut j = jobs.lock().unwrap();
+    j[index].pid = 0;
+    if j[index].cancelled {
+        j[index].done = true;
+    }
+    j[index].cancelled
+}
+
+/// Efface les morceaux d'un téléchargement annulé, et rien d'autre.
+fn remove_partial(files: &[PathBuf]) {
+    for file in files {
+        let (Some(name), Some(stem)) = (file.file_name().and_then(|n| n.to_str()), file.file_stem().and_then(|n| n.to_str())) else { continue };
+        let (part, temp) = (format!("{name}.part"), format!("{stem}.temp."));
+        for e in std::fs::read_dir(folder()).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n == name || n.starts_with(&part) || n.starts_with(&temp) || n == format!("{name}.ytdl") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
 
 pub fn folder() -> PathBuf {
     let p = Path::new(&std::env::var("USERPROFILE").unwrap_or_default()).join("Downloads").join("Etagere");
@@ -26,16 +85,14 @@ pub fn is_link(s: &str) -> bool {
 }
 
 fn ytdlp() -> PathBuf {
-    let home = std::env::var("USERPROFILE").unwrap_or_default();
-    let scoop = Path::new(&home).join("scoop").join("shims").join("yt-dlp.exe");
-    if scoop.exists() { scoop } else { PathBuf::from("yt-dlp.exe") }
+    crate::tools::find("yt-dlp.exe").unwrap_or_else(|| PathBuf::from("yt-dlp.exe"))
 }
 
 pub fn start(url: String, format: &'static str, jobs: Jobs) -> std::thread::JoinHandle<()> {
     let index = {
         let mut j = jobs.lock().unwrap();
         let label = url.split("//").nth(1).unwrap_or(&url).chars().take(34).collect();
-        j.push(Job { label, percent: 0.0, done: false, error: None });
+        j.push(Job { label, percent: 0.0, done: false, error: None, cancelled: false, pid: 0 });
         j.len() - 1
     };
     std::thread::spawn(move || {
@@ -58,6 +115,8 @@ pub fn start(url: String, format: &'static str, jobs: Jobs) -> std::thread::Join
             Ok(ch) => ch,
             Err(_) => return fail("yt-dlp introuvable".into()),
         };
+        running(&jobs, index, child.id());
+        let mut files = Vec::new();
         let mut err = child.stderr.take().unwrap();
         let errors = std::thread::spawn(move || {
             let mut s = String::new();
@@ -71,6 +130,7 @@ pub fn start(url: String, format: &'static str, jobs: Jobs) -> std::thread::Join
                 if let Some(p) = rest.split('%').next().and_then(|v| v.parse::<f32>().ok()) {
                     jobs.lock().unwrap()[index].percent = p;
                 } else if let Some(name) = rest.strip_prefix("Destination:") {
+                    files.push(PathBuf::from(name.trim()));
                     if let Some(n) = Path::new(name.trim()).file_name() {
                         jobs.lock().unwrap()[index].label = n.to_string_lossy().into_owned();
                     }
@@ -79,7 +139,9 @@ pub fn start(url: String, format: &'static str, jobs: Jobs) -> std::thread::Join
         }
         let ok = child.wait().map(|s| s.success()).unwrap_or(false);
         let log = errors.join().unwrap_or_default();
-        if ok {
+        if stopped(&jobs, index) {
+            remove_partial(&files);
+        } else if ok {
             let mut j = jobs.lock().unwrap();
             j[index].percent = 100.0;
             j[index].done = true;
@@ -92,7 +154,7 @@ pub fn start(url: String, format: &'static str, jobs: Jobs) -> std::thread::Join
 
 fn job(label: String, jobs: &Jobs) -> usize {
     let mut j = jobs.lock().unwrap();
-    j.push(Job { label, percent: 0.0, done: false, error: None });
+    j.push(Job { label, percent: 0.0, done: false, error: None, cancelled: false, pid: 0 });
     j.len() - 1
 }
 
@@ -137,6 +199,7 @@ pub fn convert(source: PathBuf, format: &'static str, jobs: Jobs) {
         });
         c.arg(&out).stdout(Stdio::null()).stderr(Stdio::piped()).creation_flags(0x0800_0000);
         let Ok(mut child) = c.spawn() else { return finish(&jobs, index, Some("ffmpeg introuvable".into())) };
+        running(&jobs, index, child.id());
         let mut total = 0.0;
         for line in BufReader::new(child.stderr.take().unwrap()).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&line);
@@ -149,6 +212,10 @@ pub fn convert(source: PathBuf, format: &'static str, jobs: Jobs) {
             }
         }
         let ok = child.wait().is_ok_and(|s| s.success()) && out.exists();
+        if stopped(&jobs, index) {
+            let _ = std::fs::remove_file(&out); // nom libre choisi au départ : c'est bien le nôtre
+            return;
+        }
         finish(&jobs, index, (!ok).then(|| "Conversion impossible pour ce fichier".to_string()));
     });
 }
@@ -170,10 +237,20 @@ pub fn cut_out(source: PathBuf, jobs: Jobs) {
         let _turn = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let script = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("sansfond.py"))).unwrap_or_default();
         let out = free(&format!("{stem} sans fond"), "png");
-        let run = Command::new("python.exe").arg(script).arg(&source).arg(&out).creation_flags(0x0800_0000).output();
+        if stopped(&jobs, index) {
+            return; // annulé pendant qu'il attendait son tour
+        }
+        let run = Command::new("python.exe").arg(script).arg(&source).arg(&out).creation_flags(0x0800_0000).spawn().and_then(|mut child| {
+            running(&jobs, index, child.id());
+            child.wait()
+        });
+        if stopped(&jobs, index) {
+            let _ = std::fs::remove_file(&out);
+            return;
+        }
         let error = match run {
-            Ok(o) if o.status.success() => None,
-            Ok(o) if o.status.code() == Some(3) => Some("Le détourage n'est pas encore installé".into()),
+            Ok(s) if s.success() => None,
+            Ok(s) if s.code() == Some(3) => Some("Le détourage n'est pas encore installé".into()),
             Ok(_) => Some("Impossible de détourer cette image".into()),
             Err(_) => Some("Python introuvable".into()),
         };

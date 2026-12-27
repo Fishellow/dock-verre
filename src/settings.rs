@@ -1,4 +1,4 @@
-//! La fenêtre de réglages : panneau en verre avec un aperçu en direct.
+//! La fenêtre de réglages : menu à gauche, pages en cartes, aperçu en direct.
 use crate::gfx::{color, rect, wide, Gfx, Pane};
 use crate::{metrics, Config};
 use windows::core::PCWSTR;
@@ -11,10 +11,21 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const W: f32 = 760.0;
-pub const H: f32 = 756.0;
-const CREAM: (f32, f32, f32) = (0.91, 0.89, 0.85);
-const INK: (f32, f32, f32) = (0.07, 0.06, 0.055);
+pub const W: f32 = 956.0;
+pub const H: f32 = 720.0;
+/// bord gauche et largeur de la partie de droite
+const X: f32 = 220.0;
+const CW: f32 = 716.0;
+const PAGES: [(&str, &str, (f32, f32, f32)); 6] = [
+    ("Général", "\u{E713}", (0.45, 0.45, 0.47)),
+    ("Barre", "\u{E90E}", (0.04, 0.52, 1.0)),
+    ("Écran", "\u{E7F4}", (0.35, 0.34, 0.84)),
+    ("Fond animé", "\u{E91B}", (0.19, 0.69, 0.78)),
+    ("Widgets", "\u{E71D}", (1.0, 0.58, 0.0)),
+    ("Outils", "\u{E896}", (0.19, 0.72, 0.34)),
+];
+const BLUE: (f32, f32, f32) = (0.04, 0.52, 1.0);
+const GREEN: (f32, f32, f32) = (0.19, 0.82, 0.35);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Flag {
@@ -50,6 +61,12 @@ pub enum Act {
     Add,
     Wallpaper,
     WallpaperOff,
+    /// afficher ou non le fond animé sur cet écran
+    Screen(usize),
+    /// lancement avec Windows : 1 widgets, 2 fond animé
+    Boot(usize),
+    /// installer l'outil n
+    Install(usize),
     Quit,
     Nothing,
 }
@@ -72,14 +89,19 @@ pub struct Panel {
     pub selected: usize,
     pub city: String,
     pub typing: bool,
+    /// (nom Windows, place, principal)
+    screens: Vec<(String, RECT, bool)>,
+    no_screens: Vec<String>,
+    /// widgets et fond animé lancés avec Windows
+    boot: [bool; 2],
+    video: String,
+    tools: [bool; 6],
 }
 
 /// Valeur d'un curseur d'après la position de la souris.
 pub fn slider_value(x: f32, column: f32) -> f32 {
     ((x - column - 96.0) / 200.0 * 100.0).clamp(0.0, 100.0).round()
 }
-
-pub const RIGHT: f32 = 396.0;
 
 impl Panel {
     pub unsafe fn open(monitor: HMONITOR, class: &[u16], c: &Config) -> windows::core::Result<Panel> {
@@ -101,7 +123,8 @@ impl Panel {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (s * 1000.0) as isize);
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let g = Gfx::new(hwnd, window, monitor, (m.left, m.top), s)?;
-        let mut p = Panel { hwnd, monitor, g, icons: Vec::new(), hits: Vec::new(), over: Act::Nothing, drag: None, tab: 0, widgets: crate::wconf::load(), columns: [24.0; 18], selected: 0, city: city_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().trim().to_string(), typing: false };
+        let mut p = Panel { hwnd, monitor, g, icons: Vec::new(), hits: Vec::new(), over: Act::Nothing, drag: None, tab: 0, widgets: crate::wconf::load(), columns: [24.0; 18], selected: 0, city: city_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default().trim().to_string(), typing: false, screens: screens(), no_screens: Vec::new(), boot: [false; 2], video: String::new(), tools: [false; 6] };
+        p.refresh();
         p.reload(c);
         crate::anim::open(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -121,6 +144,43 @@ impl Panel {
         }
     }
 
+    /// Relit ce qui est écrit sur le disque (fond choisi, écrans, démarrage).
+    pub fn refresh(&mut self) {
+        let read = |n: &str| std::fs::read_to_string(beside(n)).unwrap_or_default().trim().trim_start_matches('\u{feff}').to_string();
+        self.video = read("fond.txt");
+        self.no_screens = read("fond-ecrans.txt").lines().map(|l| l.trim().to_string()).collect();
+        self.tools = std::array::from_fn(crate::tools::installed);
+        self.boot = [crate::tools::starts("WidgetsVerre"), !beside("fond-manuel.txt").exists()];
+    }
+
+    /// Met ou enlève le fond animé sur un écran.
+    pub fn toggle_screen(&mut self, n: usize) {
+        let Some((name, ..)) = self.screens.get(n) else { return };
+        match self.no_screens.iter().position(|s| s == name) {
+            Some(i) => drop(self.no_screens.remove(i)),
+            None => self.no_screens.push(name.clone()),
+        }
+        let _ = std::fs::write(beside("fond-ecrans.txt"), self.no_screens.join("\n"));
+        if !self.video.is_empty() {
+            let _ = std::process::Command::new(beside("fond.exe")).spawn();
+        }
+    }
+
+    pub fn toggle_boot(&mut self, n: usize) {
+        if n == 1 {
+            crate::tools::set_starts("WidgetsVerre", "widgets.exe", !self.boot[0]);
+        } else if self.boot[1] {
+            let _ = std::fs::write(beside("fond-manuel.txt"), "");
+            crate::tools::set_starts("FondVerre", "fond.exe", false);
+        } else {
+            let _ = std::fs::remove_file(beside("fond-manuel.txt"));
+            if !self.video.is_empty() {
+                crate::tools::set_starts("FondVerre", "fond.exe", true);
+            }
+        }
+        self.refresh();
+    }
+
     pub unsafe fn reload(&mut self, c: &Config) {
         self.icons = c.apps.iter().map(|a| self.g.thumbnail(&a.path, 128, true)).collect();
     }
@@ -134,86 +194,121 @@ impl Panel {
             .unwrap_or(Act::Nothing)
     }
 
-    unsafe fn label(&self, text: &str, x: f32, y: f32) {
-        self.g.text(text, rect(x, y, 260.0, 30.0), 13.0, false, false, color(1.0, 1.0, 1.0, 0.93));
+    unsafe fn text(&self, s: &str, x: f32, y: f32, w: f32, size: f32, bold: bool, alpha: f32) {
+        self.g.text(s, rect(x, y, w, size + 10.0), size, bold, false, color(1.0, 1.0, 1.0, alpha));
     }
 
     unsafe fn title(&self, text: &str, x: f32, y: f32) {
-        self.g.text(text, rect(x, y, 520.0, 24.0), 12.0, true, false, color(CREAM.0, CREAM.1, CREAM.2, 0.7));
+        self.g.text(text, rect(x, y, 520.0, 24.0), 12.0, true, false, color(1.0, 1.0, 1.0, 0.55));
     }
 
-    unsafe fn switch(&mut self, label: &str, x: f32, y: f32, on: bool, flag: Flag) {
-        self.label(label, x, y);
-        let r = rect(x + 296.0, y + 5.0, 40.0, 21.0);
-        let hover = self.over == Act::Toggle(flag);
-        let fill = if on { color(CREAM.0, CREAM.1, CREAM.2, 1.0) } else { color(1.0, 1.0, 1.0, if hover { 0.24 } else { 0.16 }) };
-        self.g.fill(r, 10.5, fill);
-        let kx = if on { r.right - 19.0 } else { r.left + 3.0 };
-        self.g.fill(rect(kx, r.top + 2.5, 16.0, 16.0), 8.0, if on { color(INK.0, INK.1, INK.2, 1.0) } else { color(1.0, 1.0, 1.0, 0.98) });
-        self.hits.push((rect(x, y, 340.0, 30.0), Act::Toggle(flag)));
+    unsafe fn card(&self, x: f32, y: f32, w: f32, h: f32) {
+        self.g.fill(rect(x, y, w, h), 12.0, color(1.0, 1.0, 1.0, 0.06));
+        self.g.stroke(rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0), 12.0, color(1.0, 1.0, 1.0, 0.07), 1.0);
     }
 
-    unsafe fn choice(&mut self, x: f32, y: f32, names: [&str; 3], selected: usize, act: fn(usize) -> Act) {
-        self.g.fill(rect(x, y, 336.0, 32.0), 10.0, color(1.0, 1.0, 1.0, 0.08));
+    unsafe fn line(&self, x: f32, y: f32, w: f32) {
+        self.g.fill(rect(x + 16.0, y, w - 32.0, 1.0), 0.0, color(1.0, 1.0, 1.0, 0.08));
+    }
+
+    /// Un bouton ; `main` : bleu.
+    unsafe fn button(&mut self, label: &str, r: D2D_RECT_F, act: Act, main: bool) {
+        let hover = self.over == act;
+        let fill = if main { color(BLUE.0, BLUE.1, BLUE.2, if hover { 1.0 } else { 0.88 }) } else { color(1.0, 1.0, 1.0, if hover { 0.2 } else { 0.1 }) };
+        self.g.fill(r, 8.0, fill);
+        self.g.text(label, r, 12.5, main, true, color(1.0, 1.0, 1.0, 0.96));
+        self.hits.push((r, act));
+    }
+
+    /// Une ligne avec son interrupteur à droite (40 de haut, 48 avec une explication).
+    unsafe fn row(&mut self, label: &str, more: &str, x: f32, y: f32, w: f32, on: bool, act: Act) {
+        let h = if more.is_empty() { 40.0 } else { 48.0 };
+        self.text(label, x + 16.0, y + if more.is_empty() { 8.0 } else { 5.0 }, w - 90.0, 13.0, false, 0.95);
+        if !more.is_empty() {
+            self.text(more, x + 16.0, y + 25.0, w - 90.0, 11.0, false, 0.45);
+        }
+        let r = rect(x + w - 58.0, y + (h - 24.0) / 2.0, 42.0, 24.0);
+        let hover = self.over == act;
+        let fill = if on { color(GREEN.0, GREEN.1, GREEN.2, 1.0) } else { color(1.0, 1.0, 1.0, if hover { 0.26 } else { 0.18 }) };
+        self.g.fill(r, 12.0, fill);
+        let kx = if on { r.right - 22.0 } else { r.left + 2.0 };
+        self.g.fill(rect(kx, r.top + 2.0, 20.0, 20.0), 10.0, color(1.0, 1.0, 1.0, 1.0));
+        self.hits.push((rect(x, y, w, h), act));
+    }
+
+    unsafe fn switch(&mut self, label: &str, x: f32, y: f32, w: f32, on: bool, flag: Flag) {
+        self.row(label, "", x, y, w, on, Act::Toggle(flag));
+    }
+
+    unsafe fn choice(&mut self, x: f32, y: f32, w: f32, names: [&str; 3], selected: usize, act: fn(usize) -> Act) {
+        self.g.fill(rect(x, y, w, 32.0), 9.0, color(0.0, 0.0, 0.0, 0.32));
+        let step = (w - 6.0) / 3.0;
         for (i, name) in names.iter().enumerate() {
-            let r = rect(x + 3.0 + i as f32 * 110.0, y + 3.0, 110.0, 26.0);
+            let r = rect(x + 3.0 + i as f32 * step, y + 3.0, step, 26.0);
             if i == selected {
-                self.g.fill(r, 8.0, color(CREAM.0, CREAM.1, CREAM.2, 1.0));
+                self.g.fill(r, 7.0, color(1.0, 1.0, 1.0, 0.22));
             } else if self.over == act(i) {
-                self.g.fill(r, 8.0, color(1.0, 1.0, 1.0, 0.12));
+                self.g.fill(r, 7.0, color(1.0, 1.0, 1.0, 0.08));
             }
-            self.g.text(name, r, 12.5, i == selected, true, if i == selected { color(INK.0, INK.1, INK.2, 1.0) } else { color(1.0, 1.0, 1.0, 0.95) });
+            self.g.text(name, r, 12.5, i == selected, true, color(1.0, 1.0, 1.0, 0.95));
             self.hits.push((r, act(i)));
         }
     }
 
-    unsafe fn slider(&mut self, i: usize, label: &str, x: f32, y: f32, v: f32, shown: &str) {
-        self.label(label, x, y);
-        let track = rect(x + 96.0, y + 13.0, 200.0, 4.0);
+    /// Curseur dans une carte qui commence en x et fait w de large.
+    unsafe fn slider(&mut self, i: usize, label: &str, x: f32, y: f32, w: f32, v: f32, shown: &str) {
+        self.text(label, x + 16.0, y + 5.0, 110.0, 13.0, false, 0.95);
+        let left = x + w - 266.0;
+        let track = rect(left, y + 13.0, 200.0, 4.0);
         self.g.fill(track, 2.0, color(1.0, 1.0, 1.0, 0.16));
-        self.g.fill(rect(track.left, track.top, 2.0 * v, 4.0), 2.0, color(CREAM.0, CREAM.1, CREAM.2, 1.0));
-        self.columns[i] = x;
+        self.g.fill(rect(left, track.top, 2.0 * v, 4.0), 2.0, color(BLUE.0, BLUE.1, BLUE.2, 1.0));
+        self.columns[i] = left - 96.0;
         let grow = if self.over == Act::Slider(i) || self.drag == Some(i) { 1.0 } else { 0.0 };
-        self.g.fill(rect(track.left + 2.0 * v - 7.0 - grow, y + 8.0 - grow, 14.0 + 2.0 * grow, 14.0 + 2.0 * grow), 8.0, color(1.0, 1.0, 1.0, 1.0));
-        self.g.text(shown, rect(x + 300.0, y, 56.0, 30.0), 11.5, false, true, color(1.0, 1.0, 1.0, 0.65));
-        self.hits.push((rect(track.left - 8.0, y, 216.0, 30.0), Act::Slider(i)));
+        self.g.fill(rect(left + 2.0 * v - 8.0 - grow, y + 7.0 - grow, 16.0 + 2.0 * grow, 16.0 + 2.0 * grow), 9.0, color(1.0, 1.0, 1.0, 1.0));
+        self.g.text(shown, rect(x + w - 58.0, y, 52.0, 30.0), 11.5, false, true, color(1.0, 1.0, 1.0, 0.6));
+        self.hits.push((rect(left - 8.0, y, 216.0, 30.0), Act::Slider(i)));
     }
 
     /// `slide` : 0 barre visible, 1 barre partie (pour montrer la disparition).
     pub unsafe fn draw(&mut self, c: &Config, slide: f32, save: Option<&str>) -> windows::core::Result<()> {
         self.hits.clear();
         let white = |a: f32| color(1.0, 1.0, 1.0, a);
-        let back = Pane { r: rect(0.0, 0.0, W, H), radius: 20.0 };
+        let back = Pane { r: rect(0.0, 0.0, W, H), radius: 18.0 };
         self.g.begin(&[(&back, 1.0)], save.is_some());
         let g = &self.g;
-        g.fill(back.r, 20.0, color(0.05, 0.045, 0.04, 0.84));
-        g.stroke(rect(0.5, 0.5, W - 1.0, H - 1.0), 20.0, color(CREAM.0, CREAM.1, CREAM.2, 0.28), 1.0);
-        g.text("Réglages", rect(24.0, 14.0, 200.0, 30.0), 18.0, true, false, white(0.97));
-        let close = rect(W - 46.0, 14.0, 30.0, 30.0);
-        if self.over == Act::Close {
-            g.fill(close, 8.0, color(0.85, 0.27, 0.3, 0.9));
+        g.fill(back.r, 18.0, color(0.11, 0.11, 0.118, 0.95));
+        g.fill(rect(10.0, 10.0, 190.0, H - 20.0), 12.0, white(0.05));
+        g.stroke(rect(0.5, 0.5, W - 1.0, H - 1.0), 18.0, white(0.16), 1.0);
+        g.text("Réglages", rect(26.0, 24.0, 160.0, 28.0), 17.0, true, false, white(0.97));
+        let tab = self.tab.min(PAGES.len() - 1);
+        for (i, (name, glyph, col)) in PAGES.iter().enumerate() {
+            let r = rect(18.0, 68.0 + i as f32 * 40.0, 174.0, 34.0);
+            if i == tab {
+                self.g.fill(r, 8.0, color(BLUE.0, BLUE.1, BLUE.2, 0.9));
+            } else if self.over == Act::Tab(i) {
+                self.g.fill(r, 8.0, white(0.08));
+            }
+            let icon = rect(r.left + 8.0, r.top + 6.0, 22.0, 22.0);
+            self.g.fill(icon, 6.0, color(col.0, col.1, col.2, 1.0));
+            self.g.glyph(glyph, icon, 12.0, white(1.0));
+            self.g.text(name, rect(r.left + 40.0, r.top + 6.0, 130.0, 22.0), 13.0, i == tab, false, white(0.96));
+            self.hits.push((r, Act::Tab(i)));
         }
-        g.glyph("\u{E711}", close, 11.0, white(0.95));
+        self.text(PAGES[tab].0, X, 18.0, 400.0, 20.0, true, 0.98);
+        let close = rect(W - 46.0, 16.0, 28.0, 28.0);
+        self.g.fill(close, 14.0, if self.over == Act::Close { color(0.95, 0.3, 0.3, 0.95) } else { white(0.1) });
+        self.g.glyph("\u{E711}", close, 10.0, white(0.95));
         self.hits.push((close, Act::Close));
-        self.choice(212.0, 13.0, ["Barre", "Écran", "Widgets"], self.tab, Act::Tab);
 
-        match self.tab {
-            0 => self.bar_tab(c, slide),
-            1 => self.screen_tab(c),
-            _ => self.widgets_tab(),
+        match tab {
+            0 => self.general_page(c),
+            1 => self.bar_page(c, slide),
+            2 => self.screen_page(c),
+            3 => self.wallpaper_page(),
+            4 => self.widgets_tab(),
+            _ => self.tools_page(),
         }
 
-        let footer = [
-            (Act::Wallpaper, "Choisir un fond animé…", 24.0, 180.0),
-            (Act::WallpaperOff, "Arrêter le fond animé", 212.0, 170.0),
-            (Act::Quit, "Quitter et remettre la barre Windows", W - 264.0, 240.0),
-        ];
-        for (act, label, x, w) in footer {
-            let r = rect(x, H - 42.0, w, 28.0);
-            self.g.fill(r, 8.0, white(if self.over == act { 0.18 } else { 0.07 }));
-            self.g.text(label, r, 12.0, false, true, white(0.85));
-            self.hits.push((r, act));
-        }
         match save {
             Some(path) => {
                 let _ = self.g.dc.EndDraw(None, None);
@@ -224,23 +319,43 @@ impl Panel {
         Ok(())
     }
 
-    unsafe fn bar_tab(&mut self, c: &Config, slide: f32) {
+    unsafe fn general_page(&mut self, c: &Config) {
+        self.title("LANCER À L'OUVERTURE DE WINDOWS", X + 4.0, 64.0);
+        self.card(X, 90.0, CW, 146.0);
+        self.row("La barre", "Remplace la barre des tâches", X, 90.0, CW, c.startup, Act::Toggle(Flag::Startup));
+        self.line(X, 138.0, CW);
+        self.row("Les widgets", "Heure, météo, musique… sur le bureau", X, 139.0, CW, self.boot[0], Act::Boot(1));
+        self.line(X, 187.0, CW);
+        self.row("Le fond animé", "Si un fond est choisi", X, 188.0, CW, self.boot[1], Act::Boot(2));
+
+        self.title("PARTAGE D'ÉCRAN", X + 4.0, 260.0);
+        self.card(X, 286.0, CW, 48.0);
+        self.row("Visible sur Discord", "La barre apparaît dans tes streams et captures", X, 286.0, CW, c.discord, Act::Toggle(Flag::Discord));
+
+        self.title("BARRE WINDOWS", X + 4.0, 360.0);
+        self.card(X, 386.0, CW, 56.0);
+        self.text("Fermer dock-verre et retrouver la barre d'origine", X + 16.0, 402.0, 440.0, 13.0, false, 0.95);
+        self.button("Quitter et la remettre", rect(X + CW - 200.0, 399.0, 184.0, 30.0), Act::Quit, false);
+        self.text(concat!("dock-verre ", env!("CARGO_PKG_VERSION")), X + 4.0, H - 36.0, 200.0, 11.0, false, 0.35);
+    }
+
+    unsafe fn bar_page(&mut self, c: &Config, slide: f32) {
         let white = |a: f32| color(1.0, 1.0, 1.0, a);
         let (icon, step, bar_h) = metrics(c.size);
-        let stage = rect(24.0, 64.0, W - 48.0, 128.0);
+        let stage = rect(X, 60.0, CW, 128.0);
         let n = c.apps.len() + 3;
         let bar_w = n as f32 * step + 26.0;
         let bar_y = stage.bottom - bar_h - 8.0 + slide * (bar_h + 12.0);
-        let bar = Pane { r: rect((W - bar_w) / 2.0, bar_y, bar_w, bar_h), radius: bar_h * 0.36 };
+        let bar = Pane { r: rect(X + (CW - bar_w) / 2.0, bar_y, bar_w, bar_h), radius: bar_h * 0.36 };
         let g = &self.g;
         // Aperçu : un faux bas d'écran avec la barre telle qu'elle sera.
-        g.fill(stage, 14.0, color(0.13, 0.12, 0.11, 1.0));
-        g.text("Aperçu", rect(stage.left + 12.0, stage.top + 4.0, 80.0, 20.0), 11.0, false, false, white(0.6));
+        g.fill(stage, 14.0, color(0.17, 0.2, 0.3, 1.0));
+        g.text("Aperçu", rect(stage.left + 14.0, stage.top + 6.0, 80.0, 20.0), 11.0, false, false, white(0.6));
         g.dc.PushAxisAlignedClip(&stage, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         if c.shadow {
             g.fill(rect(bar.r.left - 3.0, bar.r.top + 3.0, bar_w + 6.0, bar_h + 3.0), bar.radius + 3.0, color(0.0, 0.0, 0.0, 0.28));
         }
-        g.fill(bar.r, bar.radius, color(0.22, 0.21, 0.20, 0.85));
+        g.fill(bar.r, bar.radius, color(0.12, 0.12, 0.13, 0.82));
         g.stroke(bar.r, bar.radius, white(0.25), 1.0);
         for i in 0..n {
             let r = rect(bar.r.left + 7.0 + i as f32 * step + (step - icon) / 2.0, bar.r.top + (bar_h - icon) / 2.0, icon, icon);
@@ -248,7 +363,7 @@ impl Panel {
                 let s = icon * 0.26;
                 let (cx, cy) = (r.left + icon / 2.0, r.top + icon / 2.0);
                 for (dx, dy) in [(-s - 0.8, -s - 0.8), (0.8, -s - 0.8), (-s - 0.8, 0.8), (0.8, 0.8)] {
-                    g.fill(rect(cx + dx, cy + dy, s, s), 1.2, color(CREAM.0, CREAM.1, CREAM.2, 1.0));
+                    g.fill(rect(cx + dx, cy + dy, s, s), 1.2, color(0.4, 0.75, 1.0, 1.0));
                 }
             } else if i == 1 {
                 g.glyph("\u{E721}", r, icon * 0.55, white(0.95));
@@ -261,61 +376,145 @@ impl Panel {
         }
         g.dc.PopAxisAlignedClip();
 
-        let (l, r) = (24.0, RIGHT);
-        self.title("APPARENCE", l, 210.0);
-        self.choice(l, 238.0, ["Petite", "Moyenne", "Grande"], c.size, Act::Size);
-        self.switch("Petite animation au survol", l, 282.0, c.anim, Flag::Anim);
-        self.switch("Ombre sous la barre", l, 314.0, c.shadow, Flag::Shadow);
-        self.switch("Même verre que rustyfiles", l, 346.0, c.follow, Flag::Follow);
-        self.title("LE VERRE", r, 210.0);
+        let w = (CW - 12.0) / 2.0;
+        let (l, r) = (X, X + w + 12.0);
+        self.title("APPARENCE", l + 4.0, 202.0);
+        self.card(l, 228.0, w, 180.0);
+        self.choice(l + 16.0, 240.0, w - 32.0, ["Petite", "Moyenne", "Grande"], c.size, Act::Size);
+        self.switch("Animation au survol", l, 284.0, w, c.anim, Flag::Anim);
+        self.line(l, 324.0, w);
+        self.switch("Ombre sous la barre", l, 325.0, w, c.shadow, Flag::Shadow);
+        self.line(l, 365.0, w);
+        self.switch("Même verre que rustyfiles", l, 366.0, w, c.follow, Flag::Follow);
+        self.title("LE VERRE", r + 4.0, 202.0);
+        self.card(r, 228.0, w, 180.0);
         if !c.follow {
-            self.slider(0, "Flou", r, 238.0, c.frost, &format!("{}", c.frost as i32));
-            self.slider(1, "Sombre", r, 274.0, c.tint, &format!("{}", c.tint as i32));
-            self.slider(2, "Courbure", r, 310.0, c.refraction, &format!("{}", c.refraction as i32));
-            self.slider(3, "Couleurs", r, 346.0, c.saturation, &format!("{}", c.saturation as i32));
+            self.slider(0, "Flou", r, 246.0, w, c.frost, &format!("{}", c.frost as i32));
+            self.slider(1, "Sombre", r, 284.0, w, c.tint, &format!("{}", c.tint as i32));
+            self.slider(2, "Courbure", r, 322.0, w, c.refraction, &format!("{}", c.refraction as i32));
+            self.slider(3, "Couleurs", r, 360.0, w, c.saturation, &format!("{}", c.saturation as i32));
         } else {
-            self.g.text("Flou et teinte suivent ton rustyfiles.", rect(r, 238.0, 330.0, 24.0), 11.5, false, false, white(0.55));
+            self.text("Flou et teinte suivent ton rustyfiles.", r + 16.0, 246.0, w - 32.0, 12.0, false, 0.55);
         }
 
         // Les applis
-        self.title("TES APPLIS  (flèche : déplacer à gauche, croix : retirer)", l, 450.0);
-        let cell = ((W - 110.0) / c.apps.len().max(1) as f32).min(56.0);
+        self.title("TES APPLIS  (flèche : déplacer à gauche, croix : retirer)", X + 4.0, 424.0);
+        self.card(X, 450.0, CW, 86.0);
+        let cell = ((CW - 84.0) / c.apps.len().max(1) as f32).min(56.0);
         for i in 0..c.apps.len() {
-            let x = l + i as f32 * cell;
-            let ic = rect(x + (cell - 30.0) / 2.0, 480.0, 30.0, 30.0);
+            let x = X + 10.0 + i as f32 * cell;
+            let ic = rect(x + (cell - 32.0) / 2.0, 462.0, 32.0, 32.0);
             if let Some(Some(b)) = self.icons.get(i) {
                 self.g.image(b, ic);
             }
-            let left = rect(x + cell / 2.0 - 20.0, 514.0, 19.0, 17.0);
-            let del = rect(x + cell / 2.0 + 1.0, 514.0, 19.0, 17.0);
+            let left = rect(x + cell / 2.0 - 20.0, 504.0, 19.0, 18.0);
+            let del = rect(x + cell / 2.0 + 1.0, 504.0, 19.0, 18.0);
             for (area, act, glyph) in [(left, Act::Earlier(i), "\u{E76B}"), (del, Act::Remove(i), "\u{E711}")] {
                 self.g.fill(area, 5.0, white(if self.over == act { 0.28 } else { 0.1 }));
                 self.g.glyph(glyph, area, 8.0, white(0.9));
                 self.hits.push((area, act));
             }
         }
-        let add = rect(W - 66.0, 480.0, 42.0, 42.0);
-        self.g.fill(add, 12.0, white(if self.over == Act::Add { 0.24 } else { 0.11 }));
-        self.g.glyph("\u{E710}", add, 14.0, white(0.95));
+        let add = rect(X + CW - 58.0, 470.0, 44.0, 44.0);
+        self.g.fill(add, 12.0, color(BLUE.0, BLUE.1, BLUE.2, if self.over == Act::Add { 1.0 } else { 0.85 }));
+        self.g.glyph("\u{E710}", add, 15.0, white(1.0));
         self.hits.push((add, Act::Add));
     }
 
-    unsafe fn screen_tab(&mut self, c: &Config) {
+    unsafe fn screen_page(&mut self, c: &Config) {
         let comma = |t: String| t.replace('.', ",");
-        let (l, r) = (24.0, RIGHT);
-        self.title("PROTÉGER L'ÉCRAN OLED", l, 76.0);
-        self.switch("Faire disparaître la barre", l, 104.0, c.autohide, Flag::AutoHide);
-        self.slider(4, "Apparaît après", l, 142.0, c.appear, &comma(format!("{:.1} s", c.appear / 100.0)));
-        self.slider(5, "Disparaît après", l, 178.0, c.hide_after, &comma(format!("{:.1} s", (c.hide_after / 10.0).max(0.2))));
-        self.slider(6, "Animation", l, 214.0, c.speed, &format!("{} ms", (c.speed * 5.0).max(60.0) as i32));
-        self.title("AFFICHAGE", r, 76.0);
-        self.switch("Sur les deux écrans", r, 104.0, c.second, Flag::Second);
-        self.switch("Heure et date", r, 140.0, c.clock, Flag::Clock);
-        self.switch("Langue du clavier", r, 176.0, c.lang, Flag::Lang);
-        self.switch("Bouton des icônes cachées", r, 212.0, c.tray, Flag::Tray);
-        self.switch("Les fenêtres s'arrêtent au-dessus", r, 248.0, c.reserve, Flag::Reserve);
-        self.switch("Lancer avec Windows", r, 284.0, c.startup, Flag::Startup);
-        self.switch("Visible sur Discord", r, 320.0, c.discord, Flag::Discord);
+        self.title("PROTÉGER L'ÉCRAN OLED", X + 4.0, 64.0);
+        self.card(X, 90.0, CW, 164.0);
+        self.switch("Faire disparaître la barre quand tu ne t'en sers pas", X, 90.0, CW, c.autohide, Flag::AutoHide);
+        self.line(X, 132.0, CW);
+        self.slider(4, "Apparaît après", X, 142.0, CW, c.appear, &comma(format!("{:.1} s", c.appear / 100.0)));
+        self.slider(5, "Disparaît après", X, 178.0, CW, c.hide_after, &comma(format!("{:.1} s", (c.hide_after / 10.0).max(0.2))));
+        self.slider(6, "Animation", X, 214.0, CW, c.speed, &format!("{} ms", (c.speed * 5.0).max(60.0) as i32));
+
+        self.title("AFFICHAGE", X + 4.0, 280.0);
+        self.card(X, 306.0, CW, 204.0);
+        let rows = [
+            ("Barre sur les deux écrans", c.second, Flag::Second),
+            ("Heure et date", c.clock, Flag::Clock),
+            ("Langue du clavier", c.lang, Flag::Lang),
+            ("Bouton des icônes cachées", c.tray, Flag::Tray),
+            ("Les fenêtres s'arrêtent au-dessus de la barre", c.reserve, Flag::Reserve),
+        ];
+        for (i, (label, on, flag)) in rows.into_iter().enumerate() {
+            let y = 306.0 + i as f32 * 41.0;
+            if i > 0 {
+                self.line(X, y - 1.0, CW);
+            }
+            self.switch(label, X, y, CW, on, flag);
+        }
+    }
+
+    unsafe fn wallpaper_page(&mut self) {
+        let white = |a: f32| color(1.0, 1.0, 1.0, a);
+        let name = self.video.rsplit('\\').next().unwrap_or("").to_string();
+        self.title("SUR QUELS ÉCRANS  (clique pour mettre ou enlever)", X + 4.0, 64.0);
+        self.card(X, 90.0, CW, 300.0);
+        // Les écrans dessinés à leur vraie place, les uns par rapport aux autres.
+        let screens = self.screens.clone();
+        let (mut a, mut b) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+        for (_, r, _) in &screens {
+            a = (a.0.min(r.left), a.1.min(r.top));
+            b = (b.0.max(r.right), b.1.max(r.bottom));
+        }
+        let scale = ((CW - 80.0) / (b.0 - a.0).max(1) as f32).min(232.0 / (b.1 - a.1).max(1) as f32);
+        let ox = X + (CW - (b.0 - a.0) as f32 * scale) / 2.0;
+        let oy = 90.0 + (300.0 - (b.1 - a.1) as f32 * scale) / 2.0;
+        for (i, (device, r, main)) in screens.iter().enumerate() {
+            let area = rect(ox + (r.left - a.0) as f32 * scale + 4.0, oy + (r.top - a.1) as f32 * scale + 4.0,
+                (r.right - r.left) as f32 * scale - 8.0, (r.bottom - r.top) as f32 * scale - 8.0);
+            let on = !self.no_screens.contains(device) && !self.video.is_empty();
+            let chosen = !self.no_screens.contains(device);
+            let hover = self.over == Act::Screen(i);
+            let fill = if chosen { color(BLUE.0, BLUE.1, BLUE.2, if hover { 0.62 } else { 0.45 }) } else { white(if hover { 0.14 } else { 0.06 }) };
+            self.g.fill(area, 10.0, fill);
+            self.g.stroke(area, 10.0, if chosen { color(BLUE.0, BLUE.1, BLUE.2, 1.0) } else { white(0.25) }, 2.0);
+            let mid = (area.top + area.bottom) / 2.0;
+            let width = area.right - area.left;
+            self.g.text(&format!("{}", i + 1), rect(area.left, mid - 40.0, width, 34.0), 26.0, true, true, white(0.97));
+            let size = format!("{} × {}{}", r.right - r.left, r.bottom - r.top, if *main { "  · principal" } else { "" });
+            self.g.text(&size, rect(area.left, mid - 4.0, width, 20.0), 11.5, false, true, white(0.8));
+            let state = if !chosen { "Sans fond animé" } else if on { "Fond animé" } else { "Prêt pour le fond" };
+            self.g.text(state, rect(area.left, mid + 16.0, width, 20.0), 11.5, true, true, white(if chosen { 0.95 } else { 0.55 }));
+            self.hits.push((area, Act::Screen(i)));
+        }
+
+        self.title("LA VIDÉO", X + 4.0, 416.0);
+        self.card(X, 442.0, CW, 56.0);
+        let shown = if name.is_empty() { "Aucun fond animé choisi" } else { &name };
+        self.text(shown, X + 16.0, 458.0, 380.0, 13.0, false, 0.95);
+        self.button("Choisir…", rect(X + CW - 250.0, 455.0, 112.0, 30.0), Act::Wallpaper, true);
+        self.button("Arrêter", rect(X + CW - 128.0, 455.0, 112.0, 30.0), Act::WallpaperOff, false);
+        self.card(X, 512.0, CW, 48.0);
+        self.row("Lancer avec Windows", "Le fond revient tout seul après un redémarrage", X, 512.0, CW, self.boot[1], Act::Boot(2));
+        if !self.tools[1] {
+            self.text("Il manque mpv, le lecteur gratuit du fond animé : page Outils.", X + 4.0, 576.0, CW, 12.0, false, 0.7);
+        }
+    }
+
+    unsafe fn tools_page(&mut self) {
+        self.title("CE QU'IL FAUT POUR QUE TOUT MARCHE", X + 4.0, 64.0);
+        self.card(X, 90.0, CW, 6.0 * 62.0);
+        for (i, (name, what)) in crate::tools::LIST.iter().enumerate() {
+            let y = 90.0 + i as f32 * 62.0;
+            if i > 0 {
+                self.line(X, y, CW);
+            }
+            self.text(name, X + 16.0, y + 11.0, 420.0, 14.0, true, 0.96);
+            self.text(what, X + 16.0, y + 34.0, 480.0, 11.5, false, 0.5);
+            let r = rect(X + CW - 128.0, y + 16.0, 112.0, 30.0);
+            if self.tools[i] {
+                self.g.text("✓  Installé", r, 12.5, true, true, color(GREEN.0, GREEN.1, GREEN.2, 1.0));
+            } else {
+                self.button("Installer", r, Act::Install(i), true);
+            }
+        }
+        self.text("Une fenêtre s'ouvre pour montrer l'installation. Windows peut demander ton accord.", X + 4.0, 476.0, CW, 12.0, false, 0.55);
+        self.text("Après une installation, ferme puis relance la barre.", X + 4.0, 498.0, CW, 12.0, false, 0.55);
     }
 
     unsafe fn widget_switch(&mut self, label: &str, x: f32, y: f32, on: bool, n: usize) {
@@ -324,7 +523,7 @@ impl Panel {
         if over == Act::Widget(n) {
             self.over = Act::Toggle(Flag::Anim);
         }
-        self.switch(label, x, y, on, Flag::Anim);
+        self.switch(label, x, y, 352.0, on, Flag::Anim);
         self.over = over;
         if let Some(last) = self.hits.last_mut() {
             last.1 = Act::Widget(n);
@@ -346,51 +545,52 @@ impl Panel {
     }
 
     unsafe fn widgets_tab(&mut self) {
+        const O: f32 = X - 24.0;
         const NAMES: [&str; 10] = ["Heure", "Claude", "Musique", "Bureau", "Météo", "Calendrier", "PC", "Notes", "Tâches", "Minuteur"];
         let w = self.widgets.clone();
         let white = |a: f32| color(1.0, 1.0, 1.0, a);
-        let cream = |a: f32| color(CREAM.0, CREAM.1, CREAM.2, a);
+        let accent = |a: f32| color(BLUE.0, BLUE.1, BLUE.2, a);
         // La galerie : un clic choisit le widget, la pastille l'affiche ou le cache.
         for (n, name) in NAMES.iter().enumerate() {
-            let card = rect(24.0 + (n % 5) as f32 * 144.0, 68.0 + (n / 5) as f32 * 142.0, 136.0, 132.0);
+            let card = rect(X + (n % 5) as f32 * 144.0, 68.0 + (n / 5) as f32 * 142.0, 136.0, 132.0);
             let chosen = self.selected == n;
             let hover = self.over == Act::Select(n);
             self.g.fill(card, 12.0, white(if chosen { 0.11 } else if hover { 0.08 } else { 0.045 }));
             if chosen {
-                self.g.stroke(card, 12.0, cream(0.9), 1.5);
+                self.g.stroke(card, 12.0, accent(0.9), 1.5);
             }
             self.preview(n, rect(card.left + 8.0, card.top + 10.0, 120.0, 82.0));
             self.g.text(name, rect(card.left + 10.0, card.bottom - 32.0, 90.0, 24.0), 12.5, chosen, false, white(if w.show[n] { 0.97 } else { 0.5 }));
             self.hits.push((card, Act::Select(n)));
             let dot = rect(card.right - 30.0, card.bottom - 30.0, 20.0, 20.0);
-            self.g.fill(dot, 10.0, if w.show[n] { cream(1.0) } else { white(if self.over == Act::Widget(n) { 0.3 } else { 0.14 }) });
+            self.g.fill(dot, 10.0, if w.show[n] { accent(1.0) } else { white(if self.over == Act::Widget(n) { 0.3 } else { 0.14 }) });
             if w.show[n] {
-                self.g.glyph("\u{E73E}", dot, 10.0, color(INK.0, INK.1, INK.2, 1.0));
+                self.g.glyph("\u{E73E}", dot, 10.0, white(1.0));
             }
             self.hits.push((dot, Act::Widget(n)));
         }
 
         // Le widget choisi
         let n = self.selected.min(9);
-        let big = rect(24.0, 362.0, 340.0, 196.0);
+        let big = rect(X, 362.0, 340.0, 196.0);
         self.g.fill(big, 14.0, color(0.0, 0.0, 0.0, 0.45));
         self.preview(n, rect(big.left + 14.0, big.top + 14.0, 312.0, 168.0));
-        let r = RIGHT - 8.0;
+        let r = O + 388.0;
         self.g.text(NAMES[n], rect(r, 362.0, 250.0, 30.0), 18.0, true, false, white(0.97));
-        self.widget_switch("Afficher sur le bureau", r, 398.0, w.show[n], n);
-        self.widget_switch("Verrouillé à sa place", r, 430.0, w.lock[n], 20 + n);
+        self.widget_switch("Afficher sur le bureau", r - 16.0, 390.0, w.show[n], n);
+        self.widget_switch("Verrouillé à sa place", r - 16.0, 428.0, w.lock[n], 20 + n);
         self.title("TAILLE", r, 468.0);
         let size = if w.size[n] < 80.0 { 0 } else if w.size[n] < 105.0 { 1 } else { 2 };
-        self.choice(r, 492.0, ["Petit", "Moyen", "Grand"], size, Act::SizePreset);
+        self.choice(r, 492.0, 336.0, ["Petit", "Moyen", "Grand"], size, Act::SizePreset);
         if n == 3 {
             self.title("AFFICHAGE", r, 530.0);
-            self.choice(r, 552.0, ["Étiquette", "Icônes", "Liste"], w.desk, Act::DeskStyle);
+            self.choice(r, 552.0, 336.0, ["Étiquette", "Icônes", "Liste"], w.desk, Act::DeskStyle);
         } else if n == 4 {
             self.title("VILLE  (Entrée pour enregistrer)", r, 530.0);
             let field = rect(r, 552.0, 336.0, 32.0);
             self.g.fill(field, 10.0, white(if self.typing { 0.16 } else { 0.08 }));
             if self.typing {
-                self.g.stroke(field, 10.0, cream(0.8), 1.0);
+                self.g.stroke(field, 10.0, accent(0.8), 1.0);
             }
             let shown = if self.typing { format!("{}|", self.city) } else if self.city.is_empty() { "Clique et écris ta ville".into() } else { self.city.clone() };
             self.g.text(&shown, rect(field.left + 12.0, field.top, 312.0, 32.0), 13.0, false, false, white(if self.city.is_empty() && !self.typing { 0.5 } else { 0.97 }));
@@ -398,26 +598,26 @@ impl Panel {
         }
 
         // Style du widget choisi
-        self.title("STYLE DE CE WIDGET", 24.0, 576.0);
-        let step = (W - 48.0) / crate::wconf::STYLES.len() as f32;
-        self.g.fill(rect(24.0, 600.0, W - 48.0, 32.0), 10.0, white(0.08));
+        self.title("STYLE DE CE WIDGET", X, 576.0);
+        let step = 712.0 / crate::wconf::STYLES.len() as f32;
+        self.g.fill(rect(X, 600.0, 712.0, 32.0), 10.0, white(0.08));
         for (i, name) in crate::wconf::STYLES.iter().enumerate() {
-            let chip = rect(27.0 + i as f32 * step, 603.0, step - 6.0, 26.0);
+            let chip = rect(X + 3.0 + i as f32 * step, 603.0, step - 6.0, 26.0);
             let on = w.skin[n] == i;
             if on {
-                self.g.fill(chip, 8.0, cream(1.0));
+                self.g.fill(chip, 8.0, accent(1.0));
             } else if self.over == Act::Skin(i) {
                 self.g.fill(chip, 8.0, white(0.12));
             }
-            self.g.text(name, chip, 12.5, on, true, if on { color(INK.0, INK.1, INK.2, 1.0) } else { white(0.95) });
+            self.g.text(name, chip, 12.5, on, true, if on { white(1.0) } else { white(0.95) });
             self.hits.push((chip, Act::Skin(i)));
         }
-        let all = rect(24.0, 650.0, 200.0, 30.0);
+        let all = rect(X, 658.0, 200.0, 30.0);
         self.g.fill(all, 10.0, white(if self.over == Act::SkinAll { 0.2 } else { 0.09 }));
         self.g.text("Mettre ce style partout", all, 12.5, false, true, white(0.95));
         self.hits.push((all, Act::SkinAll));
-        self.widget_switch("Versions compactes", r, 642.0, w.compact, 10);
-        self.widget_switch("Icônes Windows sur le bureau", r, 670.0, w.icons, 11);
+        self.widget_switch("Versions compactes", r - 16.0, 640.0, w.compact, 10);
+        self.widget_switch("Icônes Windows sur le bureau", r - 16.0, 676.0, w.icons, 11);
     }
 
     /// Une touche tapée dans le champ de la ville.
@@ -450,4 +650,26 @@ impl Panel {
 
 fn city_file() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("ville.txt")))
+}
+
+fn beside(name: &str) -> std::path::PathBuf {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name))).unwrap_or_default()
+}
+
+/// Les écrans branchés, de gauche à droite.
+unsafe fn screens() -> Vec<(String, RECT, bool)> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(m, &mut info.monitorInfo).as_bool() {
+            let n = info.szDevice.iter().position(|&c| c == 0).unwrap_or(0);
+            let main = info.monitorInfo.dwFlags & 1 != 0;
+            (*(l.0 as *mut Vec<(String, RECT, bool)>)).push((String::from_utf16_lossy(&info.szDevice[..n]), info.monitorInfo.rcMonitor, main));
+        }
+        true.into()
+    }
+    let mut v: Vec<(String, RECT, bool)> = Vec::new();
+    let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut v as *mut _ as isize));
+    v.sort_by_key(|s| (s.1.left, s.1.top));
+    v
 }

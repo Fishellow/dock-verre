@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 //! Barre en verre liquide (dock au centre, infos à droite) sur chaque écran, avec l'étagère de téléchargement.
 mod dl;
+mod tools;
 mod drag;
 mod anim;
 mod gfx;
@@ -641,6 +642,8 @@ enum Zone {
     Paste,
     Kind,
     Folder,
+    /// la croix d'une ligne en cours (numéro du travail)
+    Cancel(usize),
     File(usize),
     Tab(usize),
     Nothing,
@@ -699,9 +702,9 @@ struct Shared {
     lang: &'static str,
 }
 
-fn active_jobs(sh: &Shared) -> Vec<dl::Job> {
+fn active_jobs(sh: &Shared) -> Vec<(usize, dl::Job)> {
     let j = sh.jobs.lock().unwrap();
-    j.iter().rev().filter(|j| !j.done || j.error.is_some()).take(2).cloned().collect()
+    j.iter().enumerate().rev().filter(|(_, j)| !j.cancelled && (!j.done || j.error.is_some())).take(2).map(|(n, j)| (n, j.clone())).collect()
 }
 
 impl Dock {
@@ -782,6 +785,11 @@ impl Dock {
         rect(self.panel.r.left + 14.0 + i as f32 * w, self.panel.r.top + 10.0, w, 28.0)
     }
 
+    fn cancel_rect(&self, i: usize) -> D2D_RECT_F {
+        let r = self.row_rect(i);
+        rect(r.right - 30.0, r.top + 4.0, 24.0, 22.0)
+    }
+
     fn row_rect(&self, i: usize) -> D2D_RECT_F {
         rect(self.panel.r.left + 10.0, self.panel.r.top + 66.0 + TABS_H + i as f32 * ROW, PANEL_W - 20.0, ROW - 4.0)
     }
@@ -818,7 +826,13 @@ impl Dock {
             if inside(self.folder_rect(), x, y) {
                 return Zone::Folder;
             }
-            let used = active_jobs(sh).len();
+            let jobs = active_jobs(sh);
+            let used = jobs.len();
+            for (i, (n, _)) in jobs.iter().enumerate() {
+                if inside(self.cancel_rect(i), x, y) {
+                    return Zone::Cancel(*n);
+                }
+            }
             for i in 0..self.files.len() {
                 if i + used < ROWS && inside(self.row_rect(i + used), x, y) {
                     return Zone::File(i);
@@ -1078,11 +1092,16 @@ impl Dock {
         }
 
         let jobs = active_jobs(sh);
-        for (i, j) in jobs.iter().enumerate() {
+        for (i, (n, j)) in jobs.iter().enumerate() {
             let r = self.row_rect(i);
             g.fill(r, 12.0, white(0.09));
             let x = r.left + 12.0;
-            g.text(&j.label, rect(x, r.top + 3.0, r.right - x - 10.0, 20.0), 12.5, false, false, white(0.95));
+            g.text(&j.label, rect(x, r.top + 3.0, r.right - x - 36.0, 20.0), 12.5, false, false, white(0.95));
+            let c = self.cancel_rect(i);
+            if over == Zone::Cancel(*n) {
+                g.fill(c, 8.0, color(0.9, 0.25, 0.3, 0.85 * a));
+            }
+            g.text("✕", c, 12.5, true, true, white(0.9));
             match &j.error {
                 Some(e) => g.text(e, rect(x, r.top + 23.0, r.right - x - 10.0, 18.0), 11.0, false, false, color(1.0, 0.6, 0.63, a)),
                 None => {
@@ -1203,6 +1222,26 @@ unsafe fn create(monitor: HMONITOR, class: &[u16]) -> windows::core::Result<Dock
     })
 }
 
+/// Un plantage ne doit pas laisser le PC sans barre : on note la cause, on remet la barre
+/// Windows et on relance (sauf deux plantages en moins d'une minute, pour ne pas boucler).
+fn survive() {
+    std::panic::set_hook(Box::new(|info| {
+        let log = home().join("erreur.log");
+        let again = std::fs::metadata(&log).and_then(|m| m.modified()).map_or(true, |t| t.elapsed().map_or(true, |d| d.as_secs() > 60));
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+            use std::io::Write;
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let _ = writeln!(file, "{now} {} {info}", env!("CARGO_PKG_VERSION"));
+        }
+        unsafe { old_bar(true) };
+        if again {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).arg("--apres-maj").spawn();
+            }
+        }
+    }));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |k: &str| args.iter().find_map(|a| a.strip_prefix(k).map(str::to_string));
@@ -1238,6 +1277,9 @@ fn main() {
     }
     if args.iter().any(|a| a == "--apres-maj") {
         std::thread::sleep(Duration::from_secs(3));
+    }
+    if arg("--shot=").is_none() {
+        survive();
     }
     unsafe {
         if let Err(e) = run(arg("--shot="), args.iter().any(|a| a == "--shelf")) {
@@ -1546,7 +1588,10 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                         let c = &mut sh.config;
                         match p.hit(x, y) {
                             Act::Close => close = true,
-                            Act::Tab(n) => p.tab = n,
+                            Act::Tab(n) => {
+                                p.tab = n;
+                                p.refresh();
+                            }
                             Act::Select(n) => p.selected = n,
                             Act::City => p.typing = true,
                             Act::SizePreset(n) => {
@@ -1581,8 +1626,17 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                                 }
                             }
                             Act::Quit => quit = true,
-                            Act::Wallpaper => wallpaper(true),
-                            Act::WallpaperOff => wallpaper(false),
+                            Act::Wallpaper => {
+                                wallpaper(true);
+                                p.refresh();
+                            }
+                            Act::WallpaperOff => {
+                                wallpaper(false);
+                                p.refresh();
+                            }
+                            Act::Screen(n) => p.toggle_screen(n),
+                            Act::Boot(n) => p.toggle_boot(n),
+                            Act::Install(n) => tools::install(n),
                             Act::Size(n) => (c.size, reload) = (n, true),
                             Act::Delay(n) => (c.delay, reload) = (n, true),
                             Act::Remove(i) if i < c.apps.len() => {
@@ -1743,6 +1797,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                             }
                         }
                         Zone::Folder => open(&dl::folder().to_string_lossy()),
+                        Zone::Cancel(n) => dl::cancel(&sh.jobs, n),
                         Zone::File(i) => {
                             if let Some(f) = d.files.get(i) {
                                 open(&f.0.to_string_lossy());

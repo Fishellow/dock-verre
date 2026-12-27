@@ -352,12 +352,19 @@ pub fn prepare() {
     });
 }
 
+/// Ce que la recherche montre : les sons d'abord, puis les vidéos, puis les images, projets et programmes.
+/// Le reste (code, fichiers techniques) n'apparaît pas.
+const SEARCHED: [(&str, usize); 3] = [
+    ("ext:wav;mp3;flac;m4a;aac;ogg;opus;aif;aiff;mid;flp", 5),
+    ("ext:mp4;mov;mkv;webm;avi", 9),
+    ("ext:png;jpg;jpeg;webp;gif;svg;psd;blend;prproj;aep;rbxl;rbxlx;exe;lnk", 9),
+];
+
 /// Recherche de fichiers par Everything, dans un fil à part.
 fn searcher() -> (Sender<String>, Found) {
     let (ask, rx) = channel::<String>();
     let found: Found = Default::default();
     let out = found.clone();
-    let es = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("es.exe"))).unwrap_or_default();
     std::thread::spawn(move || {
         // Everything doit tourner (en arrière-plan) pour répondre aux recherches.
         if let Some(path) = ["C:\\Program Files\\Everything\\Everything.exe", "C:\\Program Files (x86)\\Everything\\Everything.exe"]
@@ -373,13 +380,20 @@ fn searcher() -> (Sender<String>, Found) {
             let mut hits = Vec::new();
             if q.chars().count() >= 2 {
                 let out_file = std::env::temp_dir().join("dock-verre-recherche.txt");
-                let mut c = Command::new(&es);
-                c.args(["-n", "9", "-sort", "date-modified-descending", "!C:\\Windows\\", "!\\AppData\\", "!\\$Recycle.Bin\\", "!\\node_modules\\", "!C:\\ProgramData\\", "!\\.", "!ext:log;tmp;mcmeta"]);
-                c.args(q.split_whitespace());
-                c.arg("-export-txt").arg(&out_file).creation_flags(0x0800_0000);
-                if c.status().is_ok_and(|s| s.success()) {
-                    let text = std::fs::read_to_string(&out_file).unwrap_or_default();
-                    hits = text.trim_start_matches('\u{feff}').lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+                for (kinds, most) in SEARCHED {
+                    let mut c = Command::new(crate::tools::find("es.exe").unwrap_or_else(|| "es.exe".into()));
+                    c.arg("-n").arg(most.min(9 - hits.len()).to_string());
+                    c.args(["-sort", "date-modified-descending", "!C:\\Windows\\", "!\\AppData\\", "!\\$Recycle.Bin\\", "!\\node_modules\\", "!C:\\ProgramData\\", "!\\."]);
+                    c.arg(kinds).args(q.split_whitespace());
+                    c.arg("-export-txt").arg(&out_file).creation_flags(0x0800_0000);
+                    let _ = std::fs::remove_file(&out_file);
+                    if c.status().is_ok_and(|s| s.success()) {
+                        let text = std::fs::read_to_string(&out_file).unwrap_or_default();
+                        hits.extend(text.trim_start_matches('\u{feff}').lines().filter(|l| !l.is_empty()).map(str::to_string));
+                    }
+                    if hits.len() >= 9 {
+                        break;
+                    }
                 }
             }
             *out.lock().unwrap() = (q, hits);

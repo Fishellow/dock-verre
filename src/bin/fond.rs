@@ -70,12 +70,38 @@ fn video() -> String {
     std::fs::read_to_string(list()).unwrap_or_default().trim().trim_start_matches('\u{feff}').to_string()
 }
 
-fn stamp() -> Option<SystemTime> {
-    std::fs::metadata(list()).and_then(|m| m.modified()).ok()
+fn stamp() -> (Option<SystemTime>, Vec<String>) {
+    (std::fs::metadata(list()).and_then(|m| m.modified()).ok(), excluded())
 }
 
-/// Lancement avec Windows tant qu'un fond est choisi.
+/// Fichier à côté du programme.
+fn beside(name: &str) -> PathBuf {
+    list().with_file_name(name)
+}
+
+/// Les écrans où tu ne veux pas de fond animé (un nom par ligne).
+fn excluded() -> Vec<String> {
+    std::fs::read_to_string(beside("fond-ecrans.txt")).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+/// Les écrans qui doivent avoir le fond.
+unsafe fn wanted() -> Vec<(HMONITOR, RECT)> {
+    let no = excluded();
+    monitors()
+        .into_iter()
+        .filter(|(m, _)| {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            let _ = GetMonitorInfoW(*m, &mut info.monitorInfo);
+            let n = info.szDevice.iter().position(|&c| c == 0).unwrap_or(0);
+            !no.contains(&String::from_utf16_lossy(&info.szDevice[..n]))
+        })
+        .collect()
+}
+
+/// Lancement avec Windows tant qu'un fond est choisi, sauf si tu l'as désactivé dans les réglages.
 fn startup(on: bool) {
+    let on = on && !beside("fond-manuel.txt").exists();
     let exe = std::env::current_exe().map(|p| format!("\"{}\"", p.display())).unwrap_or_default();
     let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     let mut c = Command::new("reg.exe");
@@ -136,7 +162,7 @@ unsafe fn start(job: HANDLE, path: &str) -> Vec<Screen> {
     let Some((parent, behind)) = desktop() else { return Vec::new() };
     let inst = GetModuleHandleW(None).unwrap_or_default();
     let mut screens = Vec::new();
-    for (n, (monitor, area)) in monitors().into_iter().enumerate() {
+    for (n, (monitor, area)) in wanted().into_iter().enumerate() {
         let mut corner = [POINT { x: area.left, y: area.top }];
         MapWindowPoints(None, parent, &mut corner);
         let (w, h) = (area.right - area.left, area.bottom - area.top);
@@ -269,7 +295,7 @@ fn main() {
                 born = Instant::now();
             }
             // Explorateur relancé, écran branché, mpv fermé : on reconstruit.
-            let broken = screens.len() != monitors().len()
+            let broken = screens.len() != wanted().len()
                 || screens.iter_mut().any(|s| !IsWindow(s.host).as_bool() || !matches!(s.mpv.try_wait(), Ok(None)));
             if broken && born.elapsed().as_secs() > 10 {
                 stop(&mut screens);
