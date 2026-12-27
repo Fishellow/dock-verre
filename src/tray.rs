@@ -155,14 +155,30 @@ unsafe fn photo(window: HWND) -> Option<(i32, i32, Vec<u8>)> {
 /// Découpe une icône et rend transparent le fond uni autour.
 fn cut(shot: &[u8], width: i32, height: i32, area: RECT) -> (u32, u32, Vec<u8>) {
     let (w, h) = (area.right - area.left, area.bottom - area.top);
-    // L'icône occupe le milieu de sa case.
-    let side = (w.min(h) * 6 / 10).max(1);
-    let (x0, y0) = (area.left + (w - side) / 2, area.top + (h - side) / 2);
     let at = |x: i32, y: i32| -> [u8; 3] {
         let i = ((y.clamp(0, height - 1) * width + x.clamp(0, width - 1)) * 4) as usize;
         [shot[i], shot[i + 1], shot[i + 2]]
     };
     let ground = at(area.left + 3, area.top + h / 2);
+    // Où est vraiment le dessin ? Selon le PC, l'icône peut être plus grande que prévu ou
+    // décalée : on la cherche dans la case (sans ses bords arrondis) pour ne jamais la couper.
+    let edge = w.min(h) / 10;
+    let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for y in area.top + edge..area.bottom - edge {
+        for x in area.left + edge..area.right - edge {
+            let p = at(x, y);
+            if (0..3).any(|k| (p[k] as i32 - ground[k] as i32).abs() > 24) {
+                (left, top, right, bottom) = (left.min(x), top.min(y), right.max(x + 1), bottom.max(y + 1));
+            }
+        }
+    }
+    // L'icône normale garde le même cadrage qu'avant : 6/10 de la case.
+    let usual = (w.min(h) * 6 / 10).max(1);
+    let (mut side, mut x0, mut y0) = (usual, area.left + (w - usual) / 2, area.top + (h - usual) / 2);
+    if right > left && (left < x0 || top < y0 || right > x0 + usual || bottom > y0 + usual) {
+        side = usual.max((right - left).max(bottom - top) + 2);
+        (x0, y0) = ((left + right - side) / 2, (top + bottom - side) / 2);
+    }
     let mut out = Vec::with_capacity((side * side * 4) as usize);
     for y in 0..side {
         for x in 0..side {
@@ -254,4 +270,39 @@ pub fn press(wanted: String, right: bool) {
         });
         OPEN.store(false, Ordering::SeqCst);
     });
+}
+
+#[cfg(test)]
+mod decoupe {
+    use super::*;
+
+    /// Une case 40×40 grise avec un carré blanc de `size` points, posé à (x, y).
+    fn cell(x: i32, y: i32, size: i32) -> Vec<u8> {
+        let mut shot = vec![40u8; 40 * 40 * 4];
+        for row in y..y + size {
+            for col in x..x + size {
+                let i = ((row * 40 + col) * 4) as usize;
+                shot[i..i + 3].fill(255);
+            }
+        }
+        shot
+    }
+
+    fn whites(x: i32, y: i32, size: i32) -> usize {
+        let area = RECT { left: 0, top: 0, right: 40, bottom: 40 };
+        cut(&cell(x, y, size), 40, 40, area).2.chunks(4).filter(|p| p[0] == 255).count()
+    }
+
+    #[test]
+    fn une_icone_plus_grande_ou_decentree_reste_entiere() {
+        assert_eq!(whites(12, 12, 16), 256); // l'icône normale
+        assert_eq!(whites(4, 4, 32), 1024); // plus grande que prévu
+        assert_eq!(whites(20, 6, 16), 256); // pas au milieu
+    }
+
+    #[test]
+    fn une_icone_normale_garde_sa_taille() {
+        let area = RECT { left: 0, top: 0, right: 40, bottom: 40 };
+        assert_eq!(cut(&cell(12, 12, 16), 40, 40, area).0, 24);
+    }
 }

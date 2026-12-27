@@ -7,6 +7,7 @@ mod anim;
 mod gfx;
 mod winkey;
 mod popup;
+mod mixer;
 mod preview;
 mod glass;
 mod settings;
@@ -91,8 +92,8 @@ struct Config {
     tray: bool,
     #[serde(default = "yes")]
     follow: bool,
-    /// Visible sur Discord et les captures (verre plus simple).
-    #[serde(default)]
+    /// Visible sur Discord et les captures (verre plus simple). Activé d'office.
+    #[serde(rename = "visible", default = "yes")]
     discord: bool,
     /// Curseurs 0-100 : attente avant d'apparaître (x10 ms), avant de disparaître (x0,1 s), durée du trajet (x5 ms).
     #[serde(default)]
@@ -165,6 +166,14 @@ fn yes() -> bool {
 /// (icône, pas, hauteur de la barre)
 fn metrics(size: usize) -> (f32, f32, f32) {
     [(30.0, 40.0, 44.0), (36.0, 46.0, 52.0), (44.0, 56.0, 64.0)][size.min(2)]
+}
+
+/// Réduction des icônes pour que la barre (`count` applis) tienne à gauche des infos, sur un
+/// écran large de `width` points dont les infos prennent `status`.
+fn fit(count: usize, step: f32, width: f32, status: f32) -> f32 {
+    let needed = (count + 3) as f32 * step;
+    // 26 de marges dans la barre, 20 autour d'elle
+    ((width - status - 46.0) / needed).clamp(0.5, 1.0)
 }
 
 enum Event {
@@ -684,6 +693,8 @@ struct Dock {
     used: Instant,
     widths: [f32; 7],
     count: usize,
+    /// 1 = taille normale, moins quand la barre ne tient pas sur l'écran
+    fit: f32,
     note: String,
 }
 
@@ -712,11 +723,13 @@ impl Dock {
         let (_, step, h) = metrics(c.size);
         let (w, height) = self.size;
         self.count = count;
-        let dw = (count + 3) as f32 * step + 26.0;
         let top = height - h - GAP + self.hide * (h + GAP + 2.0);
         self.widths = status_widths(c);
         let sw = self.widths.iter().sum::<f32>() + 14.0;
         self.status = Pane { r: rect(w - sw - 8.0, top, sw, h), radius: h * 0.36 };
+        // Petit écran ou beaucoup d'applis : icônes plus petites plutôt que coupées.
+        self.fit = fit(count, step, w, sw);
+        let dw = (count + 3) as f32 * step * self.fit + 26.0;
         // Centré, mais sans jamais passer sous les infos de droite.
         let x = ((w - dw) / 2.0).min(w - sw - 16.0 - dw).max(4.0);
         self.dock = Pane { r: rect(x, top, dw, h), radius: h * 0.36 };
@@ -753,6 +766,7 @@ impl Dock {
     /// Case i du dock : 0 Windows, 1 recherche, puis les applis, puis l'étagère.
     fn slot(&self, c: &Config, i: usize) -> D2D_RECT_F {
         let (icon, step, h) = metrics(c.size);
+        let (icon, step) = (icon * self.fit, step * self.fit);
         let extra = if i >= 2 { 4.0 } else { 0.0 } + if i == self.count + 2 { 8.0 } else { 0.0 };
         let x = self.dock.r.left + 7.0 + i as f32 * step + (step - icon) / 2.0 + extra;
         rect(x, self.dock.r.top + (h - icon) / 2.0, icon, icon)
@@ -952,7 +966,7 @@ impl Dock {
                 g.stroke(p.r, p.radius, white(0.13), 1.0);
             }
         }
-        let (icon, _, _) = metrics(c.size);
+        let icon = metrics(c.size).0 * self.fit;
         let u = icon / 30.0;
         for i in 0..self.count + 3 {
             let r = self.slot(c, i);
@@ -1043,7 +1057,7 @@ impl Dock {
             Zone::App(i) => sh.items.get(i).map(|a| (a.name.as_str(), self.slot(c, i + 2))),
             Zone::Shelf => Some(("Télécharger un lien", self.slot(c, self.count + 2))),
             Zone::Status(i) => Some((
-                ["Icônes cachées", "Batterie de la souris", "Clavier", "Réseau", "Son (molette)", "Calendrier et notifications", "Réglages"][i],
+                ["Icônes cachées", "Batterie de la souris", "Clavier", "Réseau", "Volume", "Calendrier et notifications", "Réglages"][i],
                 self.cell(i),
             )),
             _ => None,
@@ -1214,7 +1228,7 @@ unsafe fn create(monitor: HMONITOR, class: &[u16]) -> windows::core::Result<Dock
     g.look = rustyfiles_look();
     let empty = || Pane { r: rect(0.0, 0.0, 0.0, 0.0), radius: 0.0 };
     Ok(Dock {
-        hwnd, monitor, area: m, hide: 0.0, slide: 0.0, target: 0.0, used: Instant::now(), widths: STATUS, count: 0, scale: s, size: (w as f32 / s, h as f32 / s),
+        hwnd, monitor, area: m, hide: 0.0, slide: 0.0, target: 0.0, used: Instant::now(), widths: STATUS, count: 0, fit: 1.0, scale: s, size: (w as f32 / s, h as f32 / s),
         dock: empty(), status: empty(), panel: empty(), g,
         icons: Vec::new(), hover: Vec::new(), over: Zone::Nothing, glow: 0.0, open: 0.0, shelf_open: false, wide: false,
         mouse: None, down: None, edge: None, files: Vec::new(), hidden: false, dirty: true, animating: false, shaped: false,
@@ -1397,6 +1411,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
     }
     let demo = |k: &str| std::env::args().any(|a| a == k);
     let (test_tray, test_right, test_preview) = (demo("--sous-menu"), demo("--clic-droit"), demo("--apercu"));
+    let test_mixer = demo("--melangeur");
     tray::read_battery();
     tray::refresh();
     start::prepare();
@@ -1448,6 +1463,10 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 push(d.hwnd, Event::Up(r.left + 2.0, r.top + 2.0));
                 EVENTS.with(|q| q.borrow_mut().insert(0, (d.hwnd.0 as isize, Event::Down(r.left + 2.0, r.top + 2.0))));
             }
+            if test_mixer {
+                let r = d.cell(4);
+                push(d.hwnd, Event::Right(r.left + 2.0, r.top + 2.0));
+            }
             if test_right || test_preview {
                 let i = sh.items.iter().position(|a| a.exe.eq_ignore_ascii_case("claude.exe")).unwrap_or(0);
                 let r = d.slot(&sh.config, i + 2);
@@ -1465,8 +1484,27 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         for (window, e) in events {
             if let Some((p, app)) = popup.as_mut().filter(|p| p.0.hwnd.0 as isize == window) {
                 match e {
+                    // Le mélangeur reste ouvert : on tire ses curseurs.
+                    Event::Down(x, y) | Event::Move(x, y) | Event::Up(x, y) if matches!(p.kind, popup::Kind::Mixer(_)) => {
+                        let popup::Kind::Mixer(m) = &mut p.kind else { continue };
+                        match e {
+                            Event::Down(..) => m.down(x, y),
+                            Event::Move(..) => m.moved(x, y),
+                            _ => p.close = m.up(x, y),
+                        }
+                    }
+                    Event::Wheel(_, y, delta) => {
+                        if let popup::Kind::Mixer(m) = &mut p.kind {
+                            m.wheel(y, delta);
+                        }
+                    }
                     Event::Move(x, y) => p.over = p.hit(x, y),
-                    Event::Leave => p.over = None,
+                    Event::Leave => {
+                        p.over = None;
+                        if let popup::Kind::Mixer(m) = &mut p.kind {
+                            m.moved(-1.0, -1.0);
+                        }
+                    }
                     Event::Unfocus if shot.is_none() && !tray::OPEN.load(std::sync::atomic::Ordering::SeqCst) => p.close = true,
                     Event::Quit => p.close = true,
                     Event::Key(0x1B) => p.close = true,
@@ -1475,6 +1513,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                         let Some(i) = p.hit(x, y) else { continue };
                         p.close = true;
                         match &p.kind {
+                            popup::Kind::Mixer(_) => {}
                             popup::Kind::Tray(list) => {
                                 if let Some(icon) = list.get(i) {
                                     let _ = ShowWindow(p.hwnd, SW_HIDE);
@@ -1538,10 +1577,18 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
             }
             if let Some(m) = menu_open.as_mut().filter(|m| m.hwnd.0 as isize == window) {
                 match e {
-                    Event::Move(x, y) => m.over = m.hit(x, y),
+                    Event::Move(x, y) => {
+                        // Tirer un fichier trouvé vers une autre appli
+                        if let Some(path) = m.moved(x, y) {
+                            let _ = ReleaseCapture();
+                            drag::file(m.hwnd, Path::new(&path));
+                            m.close = true;
+                        }
+                    }
                     Event::Leave => m.over = start::Act::Nothing,
+                    Event::Down(x, y) => m.press(x, y),
                     Event::Up(x, y) => m.click(x, y),
-                    Event::Right(x, y) => m.pin(x, y),
+                    Event::Right(x, y) => m.options(x, y),
                     Event::Wheel(_, _, delta) => m.turn(if delta > 0 { -1 } else { 1 }),
                     Event::Char(c) => m.typed(c),
                     Event::Key(k) => m.key(k),
@@ -1721,6 +1768,11 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                         keys(&[if delta > 0 { VK_VOLUME_UP } else { VK_VOLUME_DOWN }]);
                     }
                 }
+                // Clic droit sur le son : le mélangeur aussi.
+                Event::Right(x, y) if d.zone(&sh, x, y) == Zone::Status(4) => {
+                    d.down = Some((x, y, Zone::Status(4)));
+                    push(hwnd, Event::Up(x, y));
+                }
                 Event::Up(x, y) => {
                     let z = d.zone(&sh, x, y);
                     if d.down.take().map(|p| p.2) != Some(z) {
@@ -1756,7 +1808,15 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                         }
                         Zone::Status(1) => tray::read_battery(),
                         Zone::Status(2) => keys(&[VK_LWIN, VK_SPACE]),
-                        Zone::Status(3) | Zone::Status(4) => keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]),
+                        Zone::Status(3) => keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]),
+                        // Le mélangeur de volume de la barre.
+                        Zone::Status(4) => {
+                            if popup.is_none() && popup_closed.elapsed() > Duration::from_millis(250) {
+                                let anchor = d.above(d.cell(4), sh.config.size);
+                                d.g.close_capture();
+                                popup = popup::Popup::open(d.monitor, &class, anchor, popup::Kind::Mixer(mixer::Mixer::new())).ok().map(|p| (p, None));
+                            }
+                        }
                         Zone::Status(5) => keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
                         Zone::Status(_) => {
                             if panel.is_none() {
@@ -1979,7 +2039,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         let busy = sh.jobs.lock().unwrap().iter().any(|j| !j.done);
         let dt = last.elapsed().as_secs_f32().min(0.05);
         last = Instant::now();
-        let capture = shot.is_some() && start.elapsed().as_millis() > if test_tray || test_right { 4000 } else { 900 };
+        let capture = shot.is_some() && start.elapsed().as_millis() > if test_tray || test_right || test_mixer { 4000 } else { 900 };
         for (n, d) in docks.iter_mut().enumerate() {
             if d.hidden {
                 continue;
@@ -2081,6 +2141,18 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                         anim::skip(p.hwnd);
                     }
                 }
+            }
+        }
+        // Le mélangeur suit les applis qui commencent ou arrêtent de faire du son.
+        let grown = popup.as_mut().and_then(|(p, _)| match &mut p.kind {
+            popup::Kind::Mixer(m) => (m.stale() && m.refresh()).then_some((p.hwnd, p.monitor, p.anchor)),
+            _ => None,
+        });
+        if let Some((old, monitor, anchor)) = grown {
+            let _ = DestroyWindow(old);
+            popup = popup::Popup::open(monitor, &class, anchor, popup::Kind::Mixer(mixer::Mixer::new())).ok().map(|p| (p, None));
+            if let Some((p, _)) = &popup {
+                anim::skip(p.hwnd);
             }
         }
         if let Some((p, _)) = popup.as_mut() {
@@ -2186,5 +2258,28 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         if capture {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod reglages_de_base {
+    #[test]
+    fn visible_sur_discord_meme_apres_une_ancienne_installation() {
+        let neuf: super::Config = serde_json::from_str("{\"apps\":[]}").unwrap();
+        let ancien: super::Config = serde_json::from_str("{\"apps\":[],\"discord\":false}").unwrap();
+        let coupe: super::Config = serde_json::from_str("{\"apps\":[],\"visible\":false}").unwrap();
+        assert!(neuf.discord && ancien.discord && !coupe.discord);
+    }
+}
+
+#[cfg(test)]
+mod petit_ecran {
+    #[test]
+    fn la_barre_ne_passe_jamais_sous_les_infos() {
+        // grand écran : rien ne change
+        assert_eq!(super::fit(10, 46.0, 1920.0, 320.0), 1.0);
+        // portable 1920 à 150 % avec beaucoup d'applis : 1280 points
+        let k = super::fit(20, 46.0, 1280.0, 320.0);
+        assert!(k < 1.0 && 23.0 * 46.0 * k + 26.0 <= 1280.0 - 320.0 - 20.0);
     }
 }

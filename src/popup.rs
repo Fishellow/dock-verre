@@ -1,5 +1,6 @@
 //! Nos petits menus en verre : le clic droit et les icônes cachées.
 use crate::gfx::{color, rect, wide, Gfx, Pane};
+use crate::mixer;
 use crate::tray;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
@@ -23,6 +24,7 @@ pub struct Choice {
 pub enum Kind {
     Menu(Vec<Choice>),
     Tray(Vec<tray::Icon>),
+    Mixer(mixer::Mixer),
 }
 
 pub struct Popup {
@@ -50,6 +52,7 @@ fn measure(kind: &Kind) -> (f32, f32) {
             let rows = icons.len().div_ceil(COLS).max(1) as f32;
             (COLS as f32 * CELL + 16.0, rows * CELL + 44.0)
         }
+        Kind::Mixer(m) => (mixer::WIDTH, m.height()),
     }
 }
 
@@ -75,7 +78,7 @@ impl Popup {
         let g = Gfx::new(hwnd, RECT { left: x, top: y, right: x + w, bottom: y + h }, monitor, (m.left, m.top), s)?;
         let icons = match &kind {
             Kind::Tray(list) => list.iter().map(|i| g.bitmap(i.width, i.height, &i.pixels)).collect(),
-            Kind::Menu(_) => Vec::new(),
+            Kind::Menu(_) | Kind::Mixer(_) => Vec::new(),
         };
         crate::anim::open(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -97,7 +100,8 @@ impl Popup {
         let g = &self.g;
         g.fill(back.r, 14.0, color(0.07, 0.08, 0.11, 0.70));
         g.stroke(rect(0.5, 0.5, w - 1.0, h - 1.0), 14.0, white(0.14), 1.0);
-        match &self.kind {
+        match &mut self.kind {
+            Kind::Mixer(m) => m.draw(g),
             Kind::Menu(items) => {
                 for (i, c) in items.iter().enumerate() {
                     let r = rect(6.0, 6.0 + i as f32 * ITEM, w - 12.0, ITEM - 2.0);

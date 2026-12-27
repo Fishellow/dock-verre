@@ -44,7 +44,24 @@ pub enum Act {
     /// 0 verrouiller, 1 veille, 2 redémarrer, 3 éteindre
     Power(usize),
     Place(usize),
+    /// Ligne du clic droit : 0 ouvrir, 1 montrer dans l'explorateur, 2 épingler
+    Menu(usize),
     Nothing,
+}
+
+/// Un vrai fichier sur le disque (pas une appli du magasin Windows).
+fn on_disk(path: &str) -> bool {
+    !path.starts_with("shell:") && std::path::Path::new(path).exists()
+}
+
+/// Ouvre le dossier du fichier, avec le fichier sélectionné.
+pub unsafe fn reveal(path: &str) {
+    let name = wide(path);
+    let item = ILCreateFromPathW(PCWSTR(name.as_ptr()));
+    if !item.is_null() {
+        let _ = SHOpenFolderAndSelectItems(item, None, 0);
+        ILFree(Some(item));
+    }
 }
 
 const PLACES: [(&str, &str, &str); 4] = [
@@ -79,6 +96,10 @@ pub struct Menu {
     /// Les flèches du clavier ont servi : on montre la case choisie.
     keys: bool,
     pub opened: std::time::Instant,
+    /// Clic droit ouvert : (x, y, chemin)
+    context: Option<(f32, f32, String)>,
+    /// Bouton enfoncé sur un fichier : de quoi le faire glisser.
+    held: Option<(f32, f32, String)>,
 }
 
 /// Ce que tu as épinglé ou retiré du menu (menu.txt : « + chemin » ou « - chemin »).
@@ -390,6 +411,8 @@ fn searcher() -> (Sender<String>, Found) {
                     if c.status().is_ok_and(|s| s.success()) {
                         let text = std::fs::read_to_string(&out_file).unwrap_or_default();
                         hits.extend(text.trim_start_matches('\u{feff}').lines().filter(|l| !l.is_empty()).map(str::to_string));
+                        // les sons s'affichent sans attendre les vidéos et les images
+                        *out.lock().unwrap() = (q.clone(), hits.clone());
                     }
                     if hits.len() >= 9 {
                         break;
@@ -424,7 +447,7 @@ impl Menu {
         let (ask, found) = searcher();
         let mut menu = Menu {
             hwnd, monitor, g, close: false, apps: with_favorites(mine, CACHE.lock().unwrap().as_ref().map(|c| c.0.clone()).unwrap_or_else(|| installed())), icons: HashMap::new(), hits: Vec::new(), over: Act::Nothing,
-            query: String::new(), selected: 0, armed: None, ask, found, keys: false, opened: std::time::Instant::now(),
+            query: String::new(), selected: 0, armed: None, ask, found, keys: false, opened: std::time::Instant::now(), context: None, held: None,
             mine: Vec::new(), recent: Vec::new(), folders: Vec::new(), choices: Choices::load(),
         };
         menu.arrange(mine);
@@ -467,16 +490,34 @@ impl Menu {
         self.recent = docs;
     }
 
-    /// Clic droit : épingle ou détache ce qui est sous la souris.
-    pub fn pin(&mut self, x: f32, y: f32) {
-        let path = match self.hit(x, y) {
+    /// Le chemin de l'appli ou du fichier sous la souris.
+    fn under(&self, x: f32, y: f32) -> Option<String> {
+        match self.hit(x, y) {
             Act::Item(i) | Act::Pin(false, i) => self.shown().get(i).map(|e| e.path.clone()),
             Act::Recent(i) | Act::Pin(true, i) => self.recent.get(i).map(|e| e.path.clone()),
             _ => None,
-        };
-        if let Some(p) = path {
-            self.toggle(p);
         }
+    }
+
+    /// Clic droit : ouvrir, montrer dans l'explorateur, épingler.
+    pub fn options(&mut self, x: f32, y: f32) {
+        self.context = None;
+        self.held = None;
+        self.context = self.under(x, y).map(|p| (x, y, p));
+    }
+
+    pub fn press(&mut self, x: f32, y: f32) {
+        self.held = if self.context.is_some() { None } else { self.under(x, y).filter(|p| on_disk(p)).map(|p| (x, y, p)) };
+    }
+
+    /// Souris déplacée ; rend le fichier à faire glisser quand on a assez tiré.
+    pub fn moved(&mut self, x: f32, y: f32) -> Option<String> {
+        self.over = self.hit(x, y);
+        let (from_x, from_y, _) = self.held.as_ref()?;
+        if (x - from_x).abs() + (y - from_y).abs() <= 6.0 {
+            return None;
+        }
+        self.held.take().map(|h| h.2)
     }
 
     fn toggle(&mut self, path: String) {
@@ -540,6 +581,23 @@ impl Menu {
     }
 
     pub fn click(&mut self, x: f32, y: f32) {
+        self.held = None;
+        if let Some((_, _, path)) = self.context.take() {
+            match self.hit(x, y) {
+                Act::Menu(0) => unsafe {
+                    crate::open(&path);
+                    self.close = true;
+                },
+                Act::Menu(1) => unsafe {
+                    reveal(&path);
+                    self.close = true;
+                },
+                Act::Menu(_) => self.toggle(path),
+                // cliquer à côté ferme seulement le petit menu
+                _ => {}
+            }
+            return;
+        }
         match self.hit(x, y) {
             Act::Item(i) => self.open_item(i),
             Act::Folder(i) => {
@@ -581,6 +639,7 @@ impl Menu {
                 let _ = Command::new(program).args(args).creation_flags(0x0800_0000).spawn();
                 self.close = true;
             }
+            Act::Menu(_) => {}
             Act::Nothing => self.armed = None,
         }
     }
@@ -588,6 +647,7 @@ impl Menu {
     pub fn turn(&mut self, _step: i32) {}
 
     pub fn typed(&mut self, c: char) {
+        self.context = None;
         if c == '\u{8}' {
             self.query.pop();
         } else if !c.is_control() {
@@ -601,6 +661,7 @@ impl Menu {
 
     pub fn key(&mut self, vk: u16) {
         match vk {
+            0x1B if self.context.is_some() => self.context = None,
             0x1B => self.close = true,
             0x0D => self.open_item(self.selected),
             0x25..=0x28 => {
@@ -667,7 +728,7 @@ impl Menu {
         if self.query.is_empty() {
             let (dy, a) = (slide(0.03), fade(0.03));
             g.text("Tes applis", rect(36.0, 84.0 + dy, 200.0, 24.0), 13.0, true, false, white(0.92 * a));
-            g.text("clic droit : épingler", rect(W - 200.0, 84.0 + dy, 164.0, 24.0), 11.0, false, false, white(0.32 * a));
+            g.text("clic droit : options", rect(W - 200.0, 84.0 + dy, 164.0, 24.0), 11.0, false, false, white(0.32 * a));
             for (i, e) in shown.iter().enumerate() {
                 let dy = slide(0.04 + (i % COLS) as f32 * 0.018 + (i / COLS) as f32 * 0.04);
                 let x = 26.0 + (i % COLS) as f32 * 108.0;
@@ -800,6 +861,30 @@ impl Menu {
             let r = rect((x + 19.0 - wide / 2.0).min(W - wide - 8.0), H - 84.0, wide, 24.0);
             g.fill(r, 8.0, color(0.05, 0.05, 0.07, 0.94));
             g.text(&text, r, 11.5, false, true, white(0.95));
+        }
+        if let Some((x, y, path)) = &self.context {
+            let pinned = self.choices.pins.contains(path);
+            let mut lines = vec![(0, "\u{E8E5}", "Ouvrir")];
+            if on_disk(path) {
+                lines.push((1, "\u{E838}", "Ouvrir dans l'explorateur"));
+            }
+            lines.push((2, if pinned { "\u{E77A}" } else { "\u{E718}" }, if pinned { "Détacher" } else { "Épingler" }));
+            let (w, h) = (246.0, lines.len() as f32 * 36.0 + 12.0);
+            let (x, y) = (x.min(W - w - 8.0), y.min(H - h - 8.0));
+            let back = rect(x, y, w, h);
+            g.fill(back, 12.0, color(0.11, 0.115, 0.14, 0.98));
+            g.stroke(back, 12.0, white(0.18), 1.0);
+            // tout ce qui est dessous ne réagit plus
+            self.hits.clear();
+            for (i, (n, glyph, text)) in lines.into_iter().enumerate() {
+                let r = rect(x + 6.0, y + 6.0 + i as f32 * 36.0, w - 12.0, 34.0);
+                if self.over == Act::Menu(n) {
+                    g.fill(r, 8.0, white(0.13));
+                }
+                g.glyph(glyph, rect(r.left + 6.0, r.top, 24.0, 34.0), 13.0, white(0.85));
+                g.text(text, rect(r.left + 40.0, r.top, w - 58.0, 34.0), 13.0, false, false, white(0.96));
+                self.hits.push((r, Act::Menu(n)));
+            }
         }
         match save {
             Some(path) => {
