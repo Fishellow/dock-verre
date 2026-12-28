@@ -57,6 +57,14 @@ pub struct Gfx {
     pub px: (u32, u32),
 }
 
+/// Rend à Windows la mémoire dont le programme ne se sert pas en ce moment.
+pub fn release_memory() {
+    unsafe {
+        let me = windows::Win32::System::Threading::GetCurrentProcess();
+        let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(me, usize::MAX, usize::MAX);
+    }
+}
+
 impl Gfx {
     /// `window` : rectangle de la fenêtre en pixels, `origin` : coin haut-gauche de l'écran.
     pub unsafe fn new(hwnd: HWND, window: RECT, monitor: HMONITOR, origin: (i32, i32), scale: f32) -> Result<Gfx> {
@@ -139,6 +147,20 @@ impl Gfx {
     pub unsafe fn open_capture(&mut self) {
         if self.dup.is_none() {
             self.dup = self.output.DuplicateOutput(&self.d3d).ok();
+        }
+    }
+
+    /// Vide les réserves de la carte graphique (elles se refont au prochain dessin).
+    pub fn trim(&self) {
+        unsafe {
+            if let (Ok(device), Ok(dxgi)) = (self.dc.GetDevice(), self.d3d.cast::<IDXGIDevice3>()) {
+                if let Ok(device) = device.cast::<ID2D1Device>() {
+                    device.ClearResources(0);
+                }
+                self.ctx.ClearState();
+                self.ctx.Flush();
+                dxgi.Trim();
+            }
         }
     }
 
@@ -248,6 +270,132 @@ impl Gfx {
         self.brush.SetColor(&c);
         let t: Vec<u16> = s.encode_utf16().collect();
         self.dc.DrawText(&t, &f, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+
+    unsafe fn layout(&self, s: &str, width: f32, size: f32) -> Option<IDWriteTextLayout> {
+        let f = self
+            .dwrite
+            .CreateTextFormat(PCWSTR(wide("Segoe UI Variable Text").as_ptr()), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, PCWSTR(wide("fr-FR").as_ptr()))
+            .ok()?;
+        let t: Vec<u16> = s.encode_utf16().collect();
+        self.dwrite.CreateTextLayout(&t, &f, width, 100_000.0).ok()
+    }
+
+    unsafe fn measures(&self, s: &str, width: f32, size: f32) -> DWRITE_TEXT_METRICS {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if let Some(l) = self.layout(s, width, size) {
+            let _ = l.GetMetrics(&mut m);
+        }
+        m
+    }
+
+    /// Hauteur d'un texte qui passe à la ligne dans cette largeur.
+    pub unsafe fn paragraph_height(&self, s: &str, width: f32, size: f32) -> f32 {
+        self.measures(s, width, size).height
+    }
+
+    pub unsafe fn paragraph_width(&self, s: &str, width: f32, size: f32) -> f32 {
+        self.measures(s, width, size).width
+    }
+
+    pub unsafe fn paragraph(&self, s: &str, x: f32, y: f32, width: f32, size: f32, c: D2D1_COLOR_F) {
+        if let Some(l) = self.layout(s, width, size) {
+            self.brush.SetColor(&c);
+            self.dc.DrawTextLayout(D2D_POINT_2F { x, y }, &l, &self.brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+        }
+    }
+
+    /// Une image aux coins arrondis, qui remplit le rectangle.
+    pub unsafe fn rounded_image(&self, b: &ID2D1Bitmap1, r: D2D_RECT_F, radius: f32) {
+        let size = b.GetSize();
+        let (kx, ky) = ((r.right - r.left) / size.width, (r.bottom - r.top) / size.height);
+        let place = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: windows::Foundation::Numerics::Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: ky, M31: r.left, M32: r.top } };
+        if let Ok(brush) = self.dc.CreateBitmapBrush(b, None, Some(&place)) {
+            self.dc.FillRoundedRectangle(&rounded(r, radius), &brush);
+        }
+    }
+
+    /// Où tombe le curseur placé à `byte` : sa position et la hauteur de ligne.
+    pub unsafe fn spot(&self, s: &str, width: f32, size: f32, byte: usize) -> (f32, f32, f32) {
+        let (mut x, mut y, mut m) = (0.0, 0.0, DWRITE_HIT_TEST_METRICS::default());
+        if let Some(l) = self.layout(s, width, size) {
+            let _ = l.HitTestTextPosition(s[..byte].encode_utf16().count() as u32, false, &mut x, &mut y, &mut m);
+        }
+        (x, y, m.height)
+    }
+
+    /// La position dans le texte sous ce point.
+    pub unsafe fn index_at(&self, s: &str, width: f32, size: f32, x: f32, y: f32) -> usize {
+        let Some(l) = self.layout(s, width, size) else { return 0 };
+        let (mut trailing, mut inside, mut m) = (Default::default(), Default::default(), DWRITE_HIT_TEST_METRICS::default());
+        if l.HitTestPoint(x, y, &mut trailing, &mut inside, &mut m).is_err() {
+            return s.len();
+        }
+        let wanted = m.textPosition + if trailing.as_bool() { m.length } else { 0 };
+        let mut seen = 0;
+        for (i, c) in s.char_indices() {
+            if seen >= wanted {
+                return i;
+            }
+            seen += c.len_utf16() as u32;
+        }
+        s.len()
+    }
+
+    /// Les rectangles qui couvrent le texte entre deux positions (la sélection).
+    pub unsafe fn spans(&self, s: &str, width: f32, size: f32, from: usize, to: usize) -> Vec<D2D_RECT_F> {
+        let Some(l) = self.layout(s, width, size) else { return Vec::new() };
+        let start = s[..from].encode_utf16().count() as u32;
+        let length = s[from..to].encode_utf16().count() as u32;
+        let mut found = [DWRITE_HIT_TEST_METRICS::default(); 32];
+        let mut n = 0;
+        if l.HitTestTextRange(start, length, 0.0, 0.0, Some(&mut found), &mut n).is_err() {
+            return Vec::new();
+        }
+        found[..(n as usize).min(32)].iter().map(|m| rect(m.left, m.top, m.width.max(3.0), m.height)).collect()
+    }
+
+    /// La petite queue d'une bulle de message, au coin bas (`x`, `y`) ; `mine` : à droite.
+    pub unsafe fn tail(&self, x: f32, y: f32, mine: bool, c: D2D1_COLOR_F) {
+        let Ok(factory) = self.dc.GetFactory() else { return };
+        let Ok(path) = factory.CreatePathGeometry() else { return };
+        let Ok(sink) = path.Open() else { return };
+        let way = if mine { -1.0 } else { 1.0 };
+        let at = |dx: f32, dy: f32| D2D_POINT_2F { x: x + dx * way, y: y + dy };
+        sink.BeginFigure(at(0.0, -17.0), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(0.0, -8.0), point2: at(-1.0, -2.0), point3: at(-6.0, 0.0) });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: at(0.0, 1.0), point2: at(7.0, 0.0), point3: at(11.0, -4.0) });
+        sink.AddLine(at(11.0, -17.0));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        if sink.Close().is_ok() {
+            self.brush.SetColor(&c);
+            self.dc.FillGeometry(&path, &self.brush, None);
+        }
+    }
+
+    /// L'icône d'une appli découpée en rond, pour remplir une bulle.
+    pub unsafe fn disc(&self, path: &str, size: i32) -> Option<ID2D1Bitmap1> {
+        let (w, h, data) = pixels(path, size, true)?;
+        // Windows ajoute parfois une marge vide : on garde le dessin lui-même.
+        let solid = |x: u32, y: u32| data[((y * w + x) * 4 + 3) as usize] > 128;
+        let xs = || (0..w).filter(|&x| (0..h).any(|y| solid(x, y)));
+        let ys = || (0..h).filter(|&y| (0..w).any(|x| solid(x, y)));
+        let (left, top) = (xs().next()?, ys().next()?);
+        let side = (xs().last()? - left + 1).min(ys().last()? - top + 1);
+        let radius = side as f32 / 2.0;
+        let mut out = vec![0u8; (side * side * 4) as usize];
+        for y in 0..side {
+            for x in 0..side {
+                let far = ((x as f32 + 0.5 - radius).powi(2) + (y as f32 + 0.5 - radius).powi(2)).sqrt();
+                let cover = (radius - far).clamp(0.0, 1.0);
+                let from = (((top + y) * w + left + x) * 4) as usize;
+                let to = ((y * side + x) * 4) as usize;
+                for c in 0..4 {
+                    out[to + c] = (data[from + c] as f32 * cover).round() as u8;
+                }
+            }
+        }
+        self.bitmap(side, side, &out)
     }
 
     /// Une icône de la police système de Windows, centrée.

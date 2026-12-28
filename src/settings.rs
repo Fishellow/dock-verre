@@ -16,16 +16,19 @@ pub const H: f32 = 720.0;
 /// bord gauche et largeur de la partie de droite
 const X: f32 = 220.0;
 const CW: f32 = 716.0;
-const PAGES: [(&str, &str, (f32, f32, f32)); 6] = [
-    ("Général", "\u{E713}", (0.45, 0.45, 0.47)),
-    ("Barre", "\u{E90E}", (0.04, 0.52, 1.0)),
-    ("Écran", "\u{E7F4}", (0.35, 0.34, 0.84)),
-    ("Fond animé", "\u{E91B}", (0.19, 0.69, 0.78)),
-    ("Widgets", "\u{E71D}", (1.0, 0.58, 0.0)),
-    ("Outils", "\u{E896}", (0.19, 0.72, 0.34)),
+const PAGES: [(&str, &str); 8] = [
+    ("Général", "\u{E713}"),
+    ("Barre", "\u{E90E}"),
+    ("Écran", "\u{E7F4}"),
+    ("Claude", "\u{E8BD}"),
+    ("Ajouts", "\u{E734}"),
+    ("Fond animé", "\u{E91B}"),
+    ("Widgets", "\u{E71D}"),
+    ("Outils", "\u{E896}"),
 ];
-const BLUE: (f32, f32, f32) = (0.04, 0.52, 1.0);
-const GREEN: (f32, f32, f32) = (0.19, 0.82, 0.35);
+/// La seule couleur de la fenêtre : boutons, interrupteurs, curseurs, choix.
+const BLUE: (f32, f32, f32) = (0.29, 0.55, 1.0);
+const GREEN: (f32, f32, f32) = (0.30, 0.82, 0.52);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Flag {
@@ -38,7 +41,16 @@ pub enum Flag {
     Clock,
     Lang,
     Tray,
-    Follow, Discord }
+    Follow,
+    Discord,
+    Bubble,
+    Ask,
+    DropMenu,
+    Capture,
+    Sensors,
+    Calls,
+    Resume,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Act {
@@ -68,6 +80,10 @@ pub enum Act {
     /// installer l'outil n
     Install(usize),
     Quit,
+    /// ouvrir la discussion avec Claude
+    Chat,
+    /// ouvrir Courrier
+    Mails,
     Nothing,
 }
 
@@ -203,8 +219,8 @@ impl Panel {
     }
 
     unsafe fn card(&self, x: f32, y: f32, w: f32, h: f32) {
-        self.g.fill(rect(x, y, w, h), 12.0, color(1.0, 1.0, 1.0, 0.06));
-        self.g.stroke(rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0), 12.0, color(1.0, 1.0, 1.0, 0.07), 1.0);
+        self.g.fill(rect(x, y, w, h), 16.0, color(1.0, 1.0, 1.0, 0.045));
+        self.g.stroke(rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0), 16.0, color(1.0, 1.0, 1.0, 0.065), 1.0);
     }
 
     unsafe fn line(&self, x: f32, y: f32, w: f32) {
@@ -215,7 +231,7 @@ impl Panel {
     unsafe fn button(&mut self, label: &str, r: D2D_RECT_F, act: Act, main: bool) {
         let hover = self.over == act;
         let fill = if main { color(BLUE.0, BLUE.1, BLUE.2, if hover { 1.0 } else { 0.88 }) } else { color(1.0, 1.0, 1.0, if hover { 0.2 } else { 0.1 }) };
-        self.g.fill(r, 8.0, fill);
+        self.g.fill(r, 10.0, fill);
         self.g.text(label, r, 12.5, main, true, color(1.0, 1.0, 1.0, 0.96));
         self.hits.push((r, act));
     }
@@ -227,13 +243,67 @@ impl Panel {
         if !more.is_empty() {
             self.text(more, x + 16.0, y + 25.0, w - 90.0, 11.0, false, 0.45);
         }
-        let r = rect(x + w - 58.0, y + (h - 24.0) / 2.0, 42.0, 24.0);
-        let hover = self.over == act;
-        let fill = if on { color(GREEN.0, GREEN.1, GREEN.2, 1.0) } else { color(1.0, 1.0, 1.0, if hover { 0.26 } else { 0.18 }) };
-        self.g.fill(r, 12.0, fill);
-        let kx = if on { r.right - 22.0 } else { r.left + 2.0 };
-        self.g.fill(rect(kx, r.top + 2.0, 20.0, 20.0), 10.0, color(1.0, 1.0, 1.0, 1.0));
+        self.toggle(x + w - 58.0, y + (h - 24.0) / 2.0, on, self.over == act);
         self.hits.push((rect(x, y, w, h), act));
+    }
+
+    /// L'interrupteur seul.
+    unsafe fn toggle(&self, x: f32, y: f32, on: bool, hover: bool) {
+        let r = rect(x, y, 42.0, 24.0);
+        let fill = if on { color(BLUE.0, BLUE.1, BLUE.2, 1.0) } else { color(1.0, 1.0, 1.0, if hover { 0.24 } else { 0.15 }) };
+        self.g.fill(r, 12.0, fill);
+        let kx = if on { r.right - 21.0 } else { r.left + 3.0 };
+        self.g.fill(rect(kx, r.top + 3.0, 18.0, 18.0), 9.0, color(1.0, 1.0, 1.0, if on { 1.0 } else { 0.85 }));
+    }
+
+    /// Une carte par fonction : son dessin, son nom, ce qu'elle fait, et de quoi la couper.
+    unsafe fn feature(&mut self, glyph: &str, name: &str, what: &str, y: f32, on: bool, flag: Flag) {
+        let act = Act::Toggle(flag);
+        self.card(X, y, CW, 68.0);
+        if self.over == act {
+            self.g.fill(rect(X, y, CW, 68.0), 16.0, color(1.0, 1.0, 1.0, 0.03));
+        }
+        let tile = rect(X + 14.0, y + 14.0, 40.0, 40.0);
+        self.g.fill(tile, 11.0, if on { color(BLUE.0, BLUE.1, BLUE.2, 0.18) } else { color(1.0, 1.0, 1.0, 0.06) });
+        self.g.glyph(glyph, tile, 17.0, if on { color(0.62, 0.76, 1.0, 1.0) } else { color(1.0, 1.0, 1.0, 0.4) });
+        self.text(name, X + 70.0, y + 12.0, CW - 160.0, 14.0, true, 0.96);
+        self.text(what, X + 70.0, y + 37.0, CW - 160.0, 11.5, false, 0.5);
+        self.toggle(X + CW - 58.0, y + 22.0, on, self.over == act);
+        self.hits.push((rect(X, y, CW, 68.0), act));
+    }
+
+    unsafe fn claude_page(&mut self, c: &Config) {
+        self.feature("\u{E8BD}", "La bulle Claude", "À gauche de la barre : un clic pour discuter, clic droit pour le reste", 68.0, c.bubble, Flag::Bubble);
+        self.feature("\u{E945}", "Claude sur ton texte", "Sélectionne du texte puis Ctrl + Alt + C : corriger, traduire, raccourcir", 148.0, c.ask, Flag::Ask);
+        self.title("À LA DEMANDE", X + 4.0, 240.0);
+        self.card(X, 266.0, CW, 112.0);
+        self.text("Discussion", X + 16.0, 280.0, 400.0, 13.0, false, 0.95);
+        self.button("Ouvrir", rect(X + CW - 128.0, 277.0, 112.0, 30.0), Act::Chat, true);
+        self.line(X, 322.0, CW);
+        self.text("Code de connexion", X + 16.0, 327.0, 400.0, 13.0, false, 0.95);
+        self.text("Clic droit sur la bulle : le dernier code reçu par mail est copié", X + 16.0, 349.0, 500.0, 11.0, false, 0.45);
+        self.button("Mes mails", rect(X + CW - 128.0, 335.0, 112.0, 30.0), Act::Mails, false);
+        self.text("Claude utilise ton abonnement. S'il se dit déconnecté, tape « claude auth login » dans un terminal.", X + 4.0, 394.0, CW, 12.0, false, 0.45);
+    }
+
+    unsafe fn extras_page(&mut self, c: &Config) {
+        let list = [
+            ("\u{E898}", "Lâcher un fichier", "Sur la barre : téléphone par QR code, Discord, MP3, sans fond…", c.drop_menu, Flag::DropMenu),
+            ("\u{E722}", "Captures d'écran", "La dernière attend au-dessus de la barre, prête à glisser", c.capture, Flag::Capture),
+            ("\u{E720}", "Micro et caméra", "Un signe quand une appli les utilise", c.sensors, Flag::Sensors),
+            ("\u{EA8F}", "Applis qui t'appellent", "Elles passent en orange et la barre sort", c.calls, Flag::Calls),
+            ("\u{E81C}", "Reprendre où tu en étais", "Clic droit sur la barre : rouvre tes applis d'avant", c.resume, Flag::Resume),
+        ];
+        for (i, (glyph, name, what, on, flag)) in list.into_iter().enumerate() {
+            self.feature(glyph, name, what, 68.0 + i as f32 * 78.0, on, flag);
+        }
+        self.title("DANS LA RECHERCHE DU MENU DÉMARRER", X + 4.0, 472.0);
+        self.card(X, 498.0, CW, 92.0);
+        for (i, (typed, does)) in [("12*3+5", "le résultat, Entrée pour copier"), ("minuteur 10", "le temps restant sous l'heure"), ("éteindre 30", "puis « annuler extinction » pour changer d'avis")].iter().enumerate() {
+            let y = 508.0 + i as f32 * 24.0;
+            self.text(typed, X + 16.0, y, 130.0, 12.5, true, 0.9);
+            self.text(does, X + 156.0, y, 520.0, 12.0, false, 0.5);
+        }
     }
 
     unsafe fn switch(&mut self, label: &str, x: f32, y: f32, w: f32, on: bool, flag: Flag) {
@@ -276,36 +346,41 @@ impl Panel {
         let back = Pane { r: rect(0.0, 0.0, W, H), radius: 18.0 };
         self.g.begin(&[(&back, 1.0)], save.is_some());
         let g = &self.g;
-        g.fill(back.r, 18.0, color(0.11, 0.11, 0.118, 0.95));
-        g.fill(rect(10.0, 10.0, 190.0, H - 20.0), 12.0, white(0.05));
-        g.stroke(rect(0.5, 0.5, W - 1.0, H - 1.0), 18.0, white(0.16), 1.0);
-        g.text("Réglages", rect(26.0, 24.0, 160.0, 28.0), 17.0, true, false, white(0.97));
+        g.fill(back.r, 18.0, color(0.072, 0.076, 0.09, 0.965));
+        g.fill(rect(10.0, 10.0, 190.0, H - 20.0), 14.0, white(0.035));
+        g.stroke(rect(0.5, 0.5, W - 1.0, H - 1.0), 18.0, white(0.12), 1.0);
+        g.text("dock-verre", rect(26.0, 24.0, 160.0, 26.0), 16.0, true, false, white(0.97));
+        g.text("Réglages", rect(26.0, 48.0, 160.0, 18.0), 11.5, false, false, white(0.42));
         let tab = self.tab.min(PAGES.len() - 1);
-        for (i, (name, glyph, col)) in PAGES.iter().enumerate() {
-            let r = rect(18.0, 68.0 + i as f32 * 40.0, 174.0, 34.0);
-            if i == tab {
-                self.g.fill(r, 8.0, color(BLUE.0, BLUE.1, BLUE.2, 0.9));
+        for (i, (name, glyph)) in PAGES.iter().enumerate() {
+            let r = rect(18.0, 84.0 + i as f32 * 42.0, 174.0, 36.0);
+            let on = i == tab;
+            if on {
+                self.g.fill(r, 10.0, white(0.09));
+                self.g.fill(rect(r.left, r.top + 10.0, 3.0, 16.0), 1.5, color(BLUE.0, BLUE.1, BLUE.2, 1.0));
             } else if self.over == Act::Tab(i) {
-                self.g.fill(r, 8.0, white(0.08));
+                self.g.fill(r, 10.0, white(0.05));
             }
-            let icon = rect(r.left + 8.0, r.top + 6.0, 22.0, 22.0);
-            self.g.fill(icon, 6.0, color(col.0, col.1, col.2, 1.0));
-            self.g.glyph(glyph, icon, 12.0, white(1.0));
-            self.g.text(name, rect(r.left + 40.0, r.top + 6.0, 130.0, 22.0), 13.0, i == tab, false, white(0.96));
+            let tint = if on { color(0.62, 0.76, 1.0, 1.0) } else { white(0.6) };
+            self.g.glyph(glyph, rect(r.left + 12.0, r.top + 7.0, 22.0, 22.0), 14.0, tint);
+            self.g.text(name, rect(r.left + 44.0, r.top + 7.0, 126.0, 22.0), 13.0, on, false, white(if on { 0.98 } else { 0.72 }));
             self.hits.push((r, Act::Tab(i)));
         }
-        self.text(PAGES[tab].0, X, 18.0, 400.0, 20.0, true, 0.98);
+        self.text(concat!("Version ", env!("CARGO_PKG_VERSION")), 26.0, H - 40.0, 160.0, 11.0, false, 0.3);
+        self.text(PAGES[tab].0, X + 4.0, 18.0, 400.0, 20.0, true, 0.98);
         let close = rect(W - 46.0, 16.0, 28.0, 28.0);
-        self.g.fill(close, 14.0, if self.over == Act::Close { color(0.95, 0.3, 0.3, 0.95) } else { white(0.1) });
-        self.g.glyph("\u{E711}", close, 10.0, white(0.95));
+        self.g.fill(close, 14.0, if self.over == Act::Close { color(0.92, 0.32, 0.34, 0.95) } else { white(0.07) });
+        self.g.glyph("\u{E711}", close, 10.0, white(0.9));
         self.hits.push((close, Act::Close));
 
         match tab {
             0 => self.general_page(c),
             1 => self.bar_page(c, slide),
             2 => self.screen_page(c),
-            3 => self.wallpaper_page(),
-            4 => self.widgets_tab(),
+            3 => self.claude_page(c),
+            4 => self.extras_page(c),
+            5 => self.wallpaper_page(),
+            6 => self.widgets_tab(),
             _ => self.tools_page(),
         }
 
@@ -336,7 +411,6 @@ impl Panel {
         self.card(X, 386.0, CW, 56.0);
         self.text("Fermer dock-verre et retrouver la barre d'origine", X + 16.0, 402.0, 440.0, 13.0, false, 0.95);
         self.button("Quitter et la remettre", rect(X + CW - 200.0, 399.0, 184.0, 30.0), Act::Quit, false);
-        self.text(concat!("dock-verre ", env!("CARGO_PKG_VERSION")), X + 4.0, H - 36.0, 200.0, 11.0, false, 0.35);
     }
 
     unsafe fn bar_page(&mut self, c: &Config, slide: f32) {

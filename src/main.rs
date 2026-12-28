@@ -7,7 +7,19 @@ mod anim;
 mod gfx;
 mod winkey;
 mod popup;
+mod calc;
+mod agent;
+mod chat;
+mod field;
+mod photos;
+mod claude;
+mod voice;
 mod mixer;
+mod phone;
+mod qr;
+mod recents;
+mod resume;
+mod signs;
 mod preview;
 mod glass;
 mod settings;
@@ -104,6 +116,27 @@ struct Config {
     speed: f32,
     #[serde(default = "half")]
     frost: f32,
+    /// La bulle Claude à gauche de la barre.
+    #[serde(default = "yes")]
+    bubble: bool,
+    /// Ctrl + Alt + C sur un texte.
+    #[serde(default = "yes")]
+    ask: bool,
+    /// Un fichier lâché sur la barre propose quoi en faire.
+    #[serde(default = "yes")]
+    drop_menu: bool,
+    /// La capture d'écran qui attend au-dessus de la barre.
+    #[serde(default = "yes")]
+    capture: bool,
+    /// Le signe micro ou caméra (à activer dans les réglages).
+    #[serde(default)]
+    sensors: bool,
+    /// L'appli qui clignote passe en orange.
+    #[serde(default = "yes")]
+    calls: bool,
+    /// « Reprendre où tu en étais ».
+    #[serde(default = "yes")]
+    resume: bool,
     #[serde(default = "half")]
     tint: f32,
     #[serde(default = "half")]
@@ -185,6 +218,7 @@ enum Event {
     Down(f32, f32),
     Up(f32, f32),
     Right(f32, f32),
+    Middle(f32, f32),
     Wheel(f32, f32, i16),
     Drop(f32, f32, Vec<String>),
     Quit,
@@ -192,6 +226,8 @@ enum Event {
     Char(char),
     Key(u16),
     Unfocus,
+    /// Ctrl + Alt + C : Claude sur le texte sélectionné.
+    Ask,
 }
 
 thread_local!(static EVENTS: RefCell<Vec<(isize, Event)>> = RefCell::new(Vec::new()));
@@ -218,6 +254,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             push(h, Event::Move(x, y));
         }
         WM_MOUSELEAVE => push(h, Event::Leave),
+        WM_SETCURSOR => {
+            let mut at = POINT::default();
+            let _ = GetCursorPos(&mut at);
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(h, &mut at);
+            if !chat::over_text(h.0 as isize, at.x as f32 / s, at.y as f32 / s) {
+                return DefWindowProcW(h, msg, w, l);
+            }
+            SetCursor(LoadCursorW(None, IDC_IBEAM).unwrap_or_default());
+            return LRESULT(1);
+        }
         WM_MOUSEWHEEL => push(h, Event::Wheel(x, y, (w.0 >> 16) as i16)),
         WM_LBUTTONDOWN => {
             SetCapture(h);
@@ -228,6 +274,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             push(h, Event::Up(x, y));
         }
         WM_RBUTTONUP => push(h, Event::Right(x, y)),
+        WM_MBUTTONUP => push(h, Event::Middle(x, y)),
         WM_CHAR => push(h, Event::Char(char::from_u32(w.0 as u32).unwrap_or('\0'))),
         WM_KEYDOWN => push(h, Event::Key(w.0 as u16)),
         WM_ACTIVATE if w.0 & 0xffff == 0 => push(h, Event::Unfocus),
@@ -247,8 +294,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             DragFinish(drop);
             push(h, Event::Drop(at.x as f32 / s, at.y as f32 / s, files));
         }
+        WM_HOTKEY => push(h, Event::Ask),
         WM_CLOSE | WM_ENDSESSION => push(h, Event::Quit),
         m if m == WM_APP + 2 => push(h, Event::Reveal),
+        m if signs::message(m, w.0, l.0) => {}
         _ => return DefWindowProcW(h, msg, w, l),
     }
     LRESULT(0)
@@ -430,6 +479,14 @@ fn items(pinned: &[App], old: &[App], open: &[(HWND, String, String)]) -> Vec<Ap
     list
 }
 
+/// Déplace un élément de la place `from` à la place `to` ; les autres se poussent.
+fn shift<T>(list: &mut Vec<T>, from: usize, to: usize) {
+    if from < list.len() && to < list.len() {
+        let item = list.remove(from);
+        list.insert(to, item);
+    }
+}
+
 /// Raccourci clavier envoyé quand tu cliques un bouton de la barre.
 unsafe fn keys(list: &[VIRTUAL_KEY]) {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
@@ -458,6 +515,11 @@ unsafe fn clipboard() -> String {
         let _ = CloseClipboard();
     }
     out.trim().to_string()
+}
+
+/// La touche est enfoncée.
+unsafe fn pressed(key: u16) -> bool {
+    windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(key as i32) < 0
 }
 
 unsafe fn pick_app() -> Option<String> {
@@ -649,6 +711,7 @@ enum Zone {
     Search,
     App(usize),
     Shelf,
+    Claude,
     /// 0 icônes cachées, 1 souris, 2 casque, 3 langue, 4 réseau, 5 son, 6 heure, 7 réglages
     Status(usize),
     Paste,
@@ -670,6 +733,10 @@ struct Dock {
     size: (f32, f32),
     dock: Pane,
     status: Pane,
+    /// La bulle Claude, à gauche de la barre.
+    bubble: Pane,
+    /// Le logo de l'appli Claude installée sur ce PC.
+    logo: Option<ID2D1Bitmap1>,
     panel: Pane,
     g: Gfx,
     icons: Vec<Option<ID2D1Bitmap1>>,
@@ -714,6 +781,9 @@ struct Shared {
     format: usize,
     time: (String, String),
     lang: &'static str,
+    /// Applis qui t'appellent (nom du programme, en minuscules).
+    calling: HashSet<String>,
+    watched: signs::Watched,
 }
 
 fn active_jobs(sh: &Shared) -> Vec<(usize, dl::Job)> {
@@ -736,6 +806,10 @@ impl Dock {
         // Centré, mais sans jamais passer sous les infos de droite.
         let x = ((w - dw) / 2.0).min(w - sw - 16.0 - dw).max(4.0);
         self.dock = Pane { r: rect(x, top, dw, h), radius: h * 0.36 };
+        // Claude : un petit rond de la taille des autres icônes.
+        let size = metrics(c.size).0;
+        let side = if c.bubble { size } else { 0.0 };
+        self.bubble = Pane { r: rect((x - size - 10.0).max(4.0), top + (h - size) / 2.0, side, side), radius: size * 0.5 };
         let shelf = self.dock.r.right - 8.0 - step / 2.0;
         let px = (shelf - PANEL_W / 2.0).min(w - PANEL_W - 8.0);
         self.panel = Pane { r: rect(px, top - PANEL_H - 10.0, PANEL_W, PANEL_H), radius: 22.0 };
@@ -825,6 +899,9 @@ impl Dock {
                 }
             }
             return Zone::Nothing;
+        }
+        if inside(self.bubble.r, x, y) {
+            return Zone::Claude;
         }
         if inside(self.status.r, x, y) {
             let mid = (self.status.r.top + self.status.r.bottom) / 2.0;
@@ -921,7 +998,7 @@ impl Dock {
             self.edge = None;
         }
         let near = p.y <= self.area.bottom && p.x >= self.area.left && p.x < self.area.right
-            && (bottom || (self.slide < 0.5 && (on(self.dock.r) || on(self.status.r))));
+            && (bottom || (self.slide < 0.5 && (on(self.dock.r) || on(self.status.r) || on(self.bubble.r))));
         if held || near || self.shelf_open || !sh.config.autohide {
             self.used = Instant::now();
         }
@@ -971,7 +1048,29 @@ impl Dock {
         }
         let icon = metrics(c.size).0 * self.fit;
         let u = icon / 30.0;
-        for i in 0..self.count + 3 {
+        let b = self.bubble.r;
+        if c.bubble {
+            // Le logo remplit tout le rond.
+            let radius = (b.bottom - b.top) / 2.0;
+            let (mx, my) = ((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0);
+            match &self.logo {
+                Some(logo) => g.image(logo, b),
+                // Sans l'appli Claude : une étoile sur un rond orange.
+                None => {
+                    g.fill(b, radius, color(0.85, 0.47, 0.34, 1.0));
+                    for n in 0..8 {
+                        let angle = n as f32 * std::f32::consts::FRAC_PI_4 + 0.2;
+                        let (dx, dy) = (angle.cos(), angle.sin());
+                        let reach = radius * if n % 2 == 0 { 0.6 } else { 0.46 };
+                        g.line(mx + dx * 2.0, my + dy * 2.0, mx + dx * reach, my + dy * reach, white(0.96), 3.0 * u);
+                    }
+                }
+            }
+            if self.over == Zone::Claude {
+                g.fill(b, radius, white(0.14 * self.glow));
+            }
+            g.stroke(rect(b.left + 0.5, b.top + 0.5, radius * 2.0 - 1.0, radius * 2.0 - 1.0), radius, white(0.18), 1.0);
+        }        for i in 0..self.count + 3 {
             let r = self.slot(c, i);
             let z = self.slot_zone(i);
             let h = match z {
@@ -1006,6 +1105,11 @@ impl Dock {
                     }
                     if h > 0.0 {
                         g.fill(t, 9.0, white(0.07 * h));
+                    }
+                    // Elle t'appelle : orange, comme dans la barre de Windows.
+                    if sh.calling.contains(&sh.items[n].exe.to_lowercase()) {
+                        g.fill(rect(r.left - 4.0, r.top - 4.0, icon + 8.0, icon + 8.0), 10.0, color(1.0, 0.55, 0.12, 0.34));
+                        g.fill(rect(t.right - 7.0, t.top - 3.0, 10.0, 10.0), 5.0, color(1.0, 0.55, 0.12, 1.0));
                     }
                     if sh.running.contains(&sh.items[n].exe.to_lowercase()) {
                         let x = (r.left + r.right) / 2.0;
@@ -1054,12 +1158,28 @@ impl Dock {
             }
         }
 
+        // Micro (orange) et caméra (vert) en service : un point à côté des infos.
+        // Un dessin de micro ou de caméra : un simple point passait pour une notification.
+        let signs = [(sh.watched.mic.is_some(), "\u{E720}", color(1.0, 0.55, 0.12, 1.0)), (sh.watched.camera.is_some(), "\u{E714}", color(0.25, 0.85, 0.4, 1.0))];
+        for (n, (_, glyph, tint)) in signs.iter().filter(|d| d.0).enumerate() {
+            let badge = rect(self.status.r.left - 4.0 + n as f32 * 20.0, self.status.r.top - 6.0, 18.0, 18.0);
+            g.fill(badge, 9.0, *tint);
+            g.glyph(glyph, badge, 10.0, color(0.07, 0.07, 0.09, 1.0));
+        }
+
         // Nom de ce qui est survolé
+        let listening = match (&sh.watched.mic, &sh.watched.camera) {
+            (_, Some(app)) => Some(format!("Caméra : {app}")),
+            (Some(app), _) => Some(format!("Micro : {app}")),
+            _ => None,
+        };
         let label: Option<(&str, D2D_RECT_F)> = match self.over {
+            Zone::Claude => Some(("Parler à Claude", self.bubble.r)),
             Zone::Start => Some(("Menu Démarrer", self.slot(c, 0))),
             Zone::Search => Some(("Rechercher", self.slot(c, 1))),
             Zone::App(i) => sh.items.get(i).map(|a| (a.name.as_str(), self.slot(c, i + 2))),
             Zone::Shelf => Some(("Télécharger un lien", self.slot(c, self.count + 2))),
+            Zone::Status(6) if listening.is_some() => listening.as_deref().map(|text| (text, self.cell(6))),
             Zone::Status(i) => Some((
                 ["Icônes cachées", "Batterie de la souris", "Batterie du casque", "Clavier", "Réseau", "Volume", "Calendrier et notifications", "Réglages"][i],
                 self.cell(i),
@@ -1069,8 +1189,10 @@ impl Dock {
         if let Some((name, r)) = label {
             if self.open < 0.05 {
                 let w = name.chars().count() as f32 * 7.0 + 22.0;
-                let pane = if inside(self.status.r, r.left + 1.0, r.top + 1.0) { &self.status } else { &self.dock };
-                let x = ((r.left + r.right - w) / 2.0).min(pane.r.right + 8.0 - w).max(pane.r.left - 8.0);
+                let pane = if inside(self.status.r, r.left + 1.0, r.top + 1.0) { &self.status } else if self.over == Zone::Claude { &self.bubble } else { &self.dock };
+                // Le rond est plus étroit que son nom : on le centre dessus, sans le ramener au bord.
+                let x = (r.left + r.right - w) / 2.0;
+                let x = if self.over == Zone::Claude { x.max(2.0) } else { x.min(pane.r.right + 8.0 - w).max(pane.r.left - 8.0) };
                 let lab = rect(x, self.dock.r.top - 30.0 + 6.0 * (1.0 - self.glow), w, 24.0);
                 g.fill(lab, 8.0, color(0.08, 0.09, 0.12, 0.86 * self.glow));
                 g.stroke(lab, 8.0, white(0.14 * self.glow), 1.0);
@@ -1173,10 +1295,22 @@ impl Dock {
         };
         let region = if gone { strip(self.dock.r) } else { px(rest(self.dock.r), 8.0, 8.0) };
         let mut add = vec![if gone { strip(self.status.r) } else { px(rest(self.status.r), 8.0, 8.0) }];
+        if self.bubble.r.right > self.bubble.r.left {
+            add.push(if gone { strip(self.bubble.r) } else { px(rest(self.bubble.r), 8.0, 8.0) });
+        }
         if !gone && self.over != Zone::Nothing {
             // La bande de la bulle de nom, au-dessus de la partie survolée seulement.
-            let pane = if matches!(self.over, Zone::Status(_)) { self.status.r } else { self.dock.r };
-            let pane = rest(pane);
+            let pane = match self.over {
+                Zone::Status(_) => self.status.r,
+                Zone::Claude => self.bubble.r,
+                _ => self.dock.r,
+            };
+            let mut pane = rest(pane);
+            if self.over == Zone::Claude {
+                // Aussi large que le nom, et à la même hauteur que celui des autres icônes.
+                let mid = (pane.left + pane.right) / 2.0;
+                pane = D2D_RECT_F { left: mid - 70.0, right: mid + 70.0, top: rest(self.dock.r).top, bottom: pane.bottom };
+            }
             add.push(px(rect(pane.left - 8.0, pane.top - 30.0, pane.right - pane.left + 16.0, 30.0), 0.0, 4.0));
         }
         if self.shelf_open || self.open > 0.01 {
@@ -1191,6 +1325,9 @@ impl Dock {
 
     unsafe fn render(&self, sh: &Shared, shot: bool) {
         let mut panes = vec![(&self.dock, 1.0), (&self.status, 1.0)];
+        if self.bubble.r.right > self.bubble.r.left {
+            panes.push((&self.bubble, 1.0));
+        }
         if self.open > 0.01 {
             panes.push((&self.panel, self.open));
         }
@@ -1231,9 +1368,11 @@ unsafe fn create(monitor: HMONITOR, class: &[u16]) -> windows::core::Result<Dock
     let mut g = Gfx::new(hwnd, window, monitor, (m.left, m.top), s)?;
     g.look = rustyfiles_look();
     let empty = || Pane { r: rect(0.0, 0.0, 0.0, 0.0), radius: 0.0 };
+    // Rien si l'appli Claude n'est pas installée : la bulle dessine alors une étoile.
+    let logo = g.disc("shell:AppsFolder\\Claude_pzs8sxrjxfjjc!Claude", 128);
     Ok(Dock {
         hwnd, monitor, area: m, hide: 0.0, slide: 0.0, target: 0.0, used: Instant::now(), widths: STATUS, count: 0, fit: 1.0, scale: s, size: (w as f32 / s, h as f32 / s),
-        dock: empty(), status: empty(), panel: empty(), g,
+        dock: empty(), status: empty(), bubble: empty(), logo, panel: empty(), g,
         icons: Vec::new(), hover: Vec::new(), over: Zone::Nothing, glow: 0.0, open: 0.0, shelf_open: false, wide: false,
         mouse: None, down: None, edge: None, files: Vec::new(), hidden: false, dirty: true, animating: false, shaped: false,
         note: String::new(),
@@ -1258,6 +1397,135 @@ fn survive() {
             }
         }
     }));
+}
+
+/// Ce qui s'épingle directement quand on le lâche sur la barre : un programme ou un dossier.
+fn pins(file: &str) -> bool {
+    let low = file.to_lowercase();
+    [".exe", ".lnk", ".url", ".appref-ms", ".bat", ".cmd"].iter().any(|e| low.ends_with(e)) || std::path::Path::new(file).is_dir()
+}
+
+const SEND: usize = 0;
+const DISCORD: usize = 1;
+const CUT_OUT: usize = 2;
+const PIN: usize = 3;
+const TO_MP3: usize = 10;
+const TO_WAV: usize = 11;
+const TO_GIF: usize = 12;
+const TO_JPG: usize = 13;
+const TO_PNG: usize = 14;
+
+fn family(file: &std::path::Path) -> &'static str {
+    match file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v" => "video",
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" => "image",
+        "mp3" | "wav" | "m4a" | "flac" | "ogg" | "opus" => "audio",
+        _ => "",
+    }
+}
+
+/// Les propositions pour des fichiers lâchés : seulement ce qui marche pour tous.
+fn offers(files: &[PathBuf]) -> Vec<popup::Choice> {
+    let choice = |id, glyph, text: &str| popup::Choice { id, glyph, text: text.to_string() };
+    let mut list = Vec::new();
+    if files.iter().all(|f| f.is_file()) {
+        list.push(choice(SEND, "\u{E8EA}", "Envoyer au téléphone"));
+    }
+    let first = files.first().map(|f| family(f)).unwrap_or("");
+    let same = if files.iter().all(|f| family(f) == first) { first } else { "" };
+    let all = |ext: &[&str]| files.iter().all(|f| f.extension().and_then(|e| e.to_str()).is_some_and(|e| ext.iter().any(|x| e.eq_ignore_ascii_case(x))));
+    match same {
+        "video" => {
+            list.push(choice(DISCORD, "\u{E73F}", "Alléger pour Discord (10 Mo)"));
+            list.push(choice(TO_MP3, "\u{E8D6}", "Garder le son en MP3"));
+            list.push(choice(TO_GIF, "\u{E786}", "En faire un GIF"));
+        }
+        "image" => {
+            list.push(choice(CUT_OUT, "\u{E8C6}", "Enlever le fond"));
+            if !all(&["jpg", "jpeg"]) {
+                list.push(choice(TO_JPG, "\u{EB9F}", "Convertir en JPG"));
+            }
+            if !all(&["png"]) {
+                list.push(choice(TO_PNG, "\u{EB9F}", "Convertir en PNG"));
+            }
+        }
+        "audio" => {
+            if !all(&["mp3"]) {
+                list.push(choice(TO_MP3, "\u{E8D6}", "Convertir en MP3"));
+            }
+            if !all(&["wav"]) {
+                list.push(choice(TO_WAV, "\u{E8D6}", "Convertir en WAV"));
+            }
+        }
+        _ => {}
+    }
+    list.push(choice(PIN, "\u{E718}", "Épingler dans la barre"));
+    list
+}
+
+fn send(files: &[PathBuf]) -> Result<popup::Kind, String> {
+    let ip = phone::local_ip().ok_or("Pas de réseau : connecte le PC au Wi-Fi")?;
+    let share = phone::share(files.to_vec(), std::net::Ipv4Addr::UNSPECIFIED, ip).map_err(|_| "Impossible d'ouvrir le partage")?;
+    let code = qr::encode(&share.url).ok_or("Impossible de faire le QR code")?;
+    Ok(popup::Kind::Phone(share, code))
+}
+
+/// Ctrl + Alt + C, pris ou rendu. Si une autre appli l'a déjà, Windows refuse et le reste marche.
+unsafe fn shortcut(hwnd: HWND, on: bool) {
+    let _ = UnregisterHotKey(hwnd, 1);
+    if on {
+        let _ = RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'C' as u32);
+    }
+}
+
+const WORKING: &str = "Claude travaille…";
+const SEARCHING: &str = "Je regarde tes derniers mails…";
+
+static CODE: std::sync::Mutex<Option<Result<(String, String), String>>> = std::sync::Mutex::new(None);
+
+/// Courrier a la connexion à Gmail : c'est lui qui cherche, et il répond une ligne.
+fn fetch_code() {
+    *CODE.lock().unwrap() = None;
+    std::thread::spawn(|| {
+        let said = claude::run(&home().join("courrier.exe"), &["--code".to_string()], "", Duration::from_secs(45));
+        let result = match said {
+            Ok(line) => match line.split('\t').collect::<Vec<_>>()[..] {
+                ["OK", code, from] => Ok((code.to_string(), from.to_string())),
+                ["ERR", why] => Err(why.to_string()),
+                _ => Err("Courrier n'a pas répondu".into()),
+            },
+            Err(_) => Err("Impossible de lire tes mails (internet ?)".into()),
+        };
+        *CODE.lock().unwrap() = Some(result);
+    });
+}
+
+/// Les applis ouvertes qui méritent d'être rouvertes : (programme, titre de la fenêtre).
+unsafe fn open_apps() -> Vec<(String, String)> {
+    let mut list: Vec<(String, String)> = Vec::new();
+    for (h, exe, full) in windows_by_exe() {
+        if !resume::worth(&exe) {
+            continue;
+        }
+        let mut text = [0u16; 300];
+        let len = GetWindowTextW(h, &mut text) as usize;
+        let one = (full, String::from_utf16_lossy(&text[..len]));
+        if !list.contains(&one) {
+            list.push(one);
+        }
+    }
+    list
+}
+
+/// Ce qui était ouvert la dernière fois et ne l'est plus : une ligne par programme.
+unsafe fn last_time(file: &Path) -> Vec<(String, String)> {
+    let running: HashSet<String> = windows_by_exe().into_iter().map(|w| w.2.to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    resume::before(file)
+        .into_iter()
+        .filter(|o| !running.contains(&o.app.to_lowercase()) && seen.insert(o.app.to_lowercase()) && Path::new(&o.app).is_file())
+        .map(|o| (o.app, o.title))
+        .collect()
 }
 
 fn main() {
@@ -1356,7 +1624,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         config.reserve = false;
         config.autohide = false;
     }
-    let mut sh = Shared { config, running: HashSet::new(), front: String::new(), items: Vec::new(), jobs: Default::default(), audio: false, mode: 0, format: 0, time: clock(), lang: language() };
+    let mut sh = Shared { config, running: HashSet::new(), front: String::new(), items: Vec::new(), jobs: Default::default(), audio: false, mode: 0, format: 0, time: clock(), lang: language(), calling: HashSet::new(), watched: Default::default() };
     let mut docks: Vec<Dock> = Vec::new();
     let mut failure = None;
     for m in monitors() {
@@ -1435,21 +1703,52 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         if let (Some(p), Some(n)) = (panel.as_mut(), std::env::args().find_map(|a| a.strip_prefix("--onglet=").and_then(|n| n.parse().ok()))) {
             p.tab = n;
             p.selected = 4;
+            sliding = Instant::now();
         }
     }
     // Tant que ce délai court, la barre se laisse photographier et son verre est figé.
     let mut shown: Option<Instant> = None;
+    let mut rested = Some(Instant::now());
+    let mut dragging = false;
+    let mut recent: Vec<recents::Recent> = Vec::new();
+    // La dernière capture d'écran, posée au-dessus de la barre le temps de la glisser quelque part.
+    let mut card: Option<popup::Popup> = None;
+    let mut card_down: Option<(f32, f32)> = None;
+    // Claude partout : la fenêtre d'où vient le texte, et le texte.
+    let mut asked = (HWND::default(), String::new());
+    let mut noted: Option<Instant> = None;
+    let reprise = home().join("reprise.json");
+    // Ce que la carte du téléphone montrait au dernier dessin : on ne la redessine que si ça change.
+    let mut card_seen: Option<(Option<usize>, bool)> = None;
+    let mut shots = signs::Shots::new();
+    let mut watched_at = Instant::now();
+    if shot.is_none() {
+        signs::listen(docks[0].hwnd);
+        shortcut(docks[0].hwnd, sh.config.ask);
+    }
 
     loop {
-        // Au repos, 20 images par seconde suffisent derrière le verre ; la souris réveille tout de suite.
-        let wait = if anim::active() {
+        // Au repos, on dort : la souris et les messages réveillent tout de suite. Le verre qui
+        // photographie l'écran et la barre qui se replie doivent, eux, regarder souvent.
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&mut at);
+        let calm = panel.is_none() && menu_open.is_none() && popup.is_none() && card.as_ref().is_none_or(|c| matches!(c.kind, popup::Kind::Phone(..))) && shown.is_none() && !preview::open()
+            && docks.iter().all(|d| {
+                let tucked = d.hidden || d.slide == 1.0;
+                let far = at.y < d.area.bottom - (200.0 * d.scale) as i32;
+                !d.shelf_open && d.mouse.is_none() && (d.hidden || far) && (sh.config.discord || tucked)
+            });
+        let gliding = popup.as_ref().is_some_and(|(p, _)| matches!(&p.kind, popup::Kind::Chat(chat) if chat.moving()));
+        let wait = if anim::active() || gliding {
             0
         } else if docks.iter().all(|d| d.hidden) {
-            25
+            200
         } else if docks.iter().any(|d| d.animating) {
             0
         } else if panel.is_some() || menu_open.is_some() || popup.is_some() || preview::open() || docks.iter().any(|d| d.mouse.is_some()) {
             16
+        } else if calm {
+            100
         } else {
             30
         };
@@ -1486,6 +1785,71 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         let mut reload = false;
         let mut quit = false;
         for (window, e) in events {
+            if matches!(e, Event::Ask) {
+                let front = GetForegroundWindow();
+                let mut at = POINT::default();
+                let _ = GetCursorPos(&mut at);
+                let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+                if let Some((p, _)) = popup.take() {
+                    let _ = DestroyWindow(p.hwnd);
+                }
+                match claude::selection() {
+                    Some(text) => {
+                        asked = (front, text);
+                        let list = claude::ACTIONS.iter().enumerate().map(|(n, a)| popup::Choice { id: 300 + n, glyph: "\u{E945}", text: a.0.to_string() }).collect();
+                        popup = popup::Popup::open(monitor, &class, at, popup::Kind::Menu(list)).ok().map(|p| (p, None));
+                    }
+                    None => {
+                        if let Some(old) = card.take() {
+                            let _ = DestroyWindow(old.hwnd);
+                        }
+                        card = popup::Popup::open(monitor, &class, at, popup::Kind::Note("Sélectionne d'abord du texte".into())).ok();
+                        card_seen = None;
+                    }
+                }
+                continue;
+            }            if let Some(p) = card.as_mut().filter(|p| p.hwnd.0 as isize == window) {
+                if let popup::Kind::Phone(..) = p.kind {
+                    match e {
+                        Event::Move(x, y) => p.over = p.hit(x, y),
+                        Event::Leave => p.over = None,
+                        Event::Up(x, y) => p.close |= p.hit(x, y) == Some(1),
+                        Event::Quit => p.close = true,
+                        _ => {}
+                    }
+                    continue;
+                }
+                if let popup::Kind::Note(_) = p.kind {
+                    p.close |= matches!(e, Event::Up(..) | Event::Quit);
+                    continue;
+                }
+                let popup::Kind::Shot(path) = &p.kind else { continue };                let path = path.clone();
+                match e {
+                    Event::Down(x, y) => card_down = Some((x, y)),
+                    Event::Move(x, y) => {
+                        p.over = p.hit(x, y);
+                        // Tirée assez loin : on la glisse où tu veux.
+                        if card_down.is_some_and(|(sx, sy)| (x - sx).abs() + (y - sy).abs() > 6.0) {
+                            card_down = None;
+                            let _ = ReleaseCapture();
+                            drag::file(p.hwnd, &path);
+                            p.close = true;
+                        }
+                    }
+                    Event::Up(x, y) => {
+                        if card_down.take().is_some() {
+                            if p.hit(x, y) == Some(0) {
+                                open(&path.to_string_lossy());
+                            }
+                            p.close = true;
+                        }
+                    }
+                    Event::Leave => p.over = None,
+                    Event::Quit => p.close = true,
+                    _ => {}
+                }
+                continue;
+            }
             if let Some((p, app)) = popup.as_mut().filter(|p| p.0.hwnd.0 as isize == window) {
                 match e {
                     // Le mélangeur reste ouvert : on tire ses curseurs.
@@ -1497,9 +1861,52 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                             _ => p.close = m.up(x, y),
                         }
                     }
-                    Event::Wheel(_, y, delta) => {
-                        if let popup::Kind::Mixer(m) = &mut p.kind {
-                            m.wheel(y, delta);
+                    Event::Wheel(_, y, delta) => match &mut p.kind {
+                        popup::Kind::Mixer(m) => m.wheel(y, delta),
+                        popup::Kind::Chat(chat) => chat.wheel(y, delta),
+                        _ => {}
+                    },
+                    // La discussion reste ouverte : on y écrit, on clique, on remonte.
+                    Event::Char(c) => {
+                        if let popup::Kind::Chat(chat) = &mut p.kind {
+                            chat.typed(c, pressed(VK_SHIFT.0));
+                        }
+                    }
+                    Event::Down(x, y) if matches!(p.kind, popup::Kind::Chat(_)) => {
+                        start::focus(p.hwnd);
+                        if let popup::Kind::Chat(chat) = &mut p.kind {
+                            chat.press(&p.g, x, y, pressed(VK_SHIFT.0));
+                        }
+                    }
+                    Event::Move(x, y) if matches!(p.kind, popup::Kind::Chat(_)) => {
+                        p.over = p.hit(x, y);
+                        if let popup::Kind::Chat(chat) = &mut p.kind {
+                            chat.drag(&p.g, x, y);
+                        }
+                    }
+                    Event::Up(x, y) if matches!(p.kind, popup::Kind::Chat(_)) => {
+                        let hit = p.hit(x, y);
+                        let popup::Kind::Chat(chat) = &mut p.kind else { continue };
+                        if chat.release() {
+                            continue;
+                        }
+                        match hit {
+                            Some(chat::CLOSE) => p.close = true,
+                            Some(chat::ADD) => {
+                                chat.add(pick_images());
+                                // La fenêtre de choix a pris le clavier : on le reprend sans se fermer.
+                                chat.picked = Some(Instant::now());
+                                start::focus(p.hwnd);
+                            }
+                            Some(id) => chat.click(id),
+                            None => {}
+                        }
+                    }
+                    Event::Right(..) if matches!(p.kind, popup::Kind::Chat(_)) => {}
+                    Event::Drop(_, _, files) if matches!(p.kind, popup::Kind::Chat(_)) => {
+                        if let popup::Kind::Chat(chat) = &mut p.kind {
+                            chat.add(files.iter().map(PathBuf::from).collect());
+                            start::focus(p.hwnd);
                         }
                     }
                     Event::Move(x, y) => p.over = p.hit(x, y),
@@ -1509,15 +1916,62 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                             m.moved(-1.0, -1.0);
                         }
                     }
+                    Event::Unfocus if matches!(&p.kind, popup::Kind::Chat(chat) if chat.picked.is_some_and(|t| t.elapsed() < Duration::from_secs(2))) => {}
                     Event::Unfocus if shot.is_none() && !tray::OPEN.load(std::sync::atomic::Ordering::SeqCst) => p.close = true,
                     Event::Quit => p.close = true,
                     Event::Key(0x1B) => p.close = true,
+                    Event::Key(key) => {
+                        if let popup::Kind::Chat(chat) = &mut p.kind {
+                            chat.key(&p.g, key, pressed(VK_SHIFT.0), pressed(VK_CONTROL.0));
+                        }
+                    }
                     Event::Up(x, y) | Event::Right(x, y) => {
                         let right = matches!(e, Event::Right(..));
                         let Some(i) = p.hit(x, y) else { continue };
                         p.close = true;
                         match &p.kind {
-                            popup::Kind::Mixer(_) => {}
+                            popup::Kind::Chat(_) => {}
+                            popup::Kind::Mixer(_) | popup::Kind::Shot(_) | popup::Kind::Phone(..) | popup::Kind::Note(_) => {}
+                            popup::Kind::Offer(list, files) => {
+                                let id = list.get(i).map(|c| c.id);
+                                let Some(d) = docks.iter_mut().find(|d| d.monitor == p.monitor) else { continue };
+                                match id {
+                                    Some(SEND) => match send(files) {
+                                        Ok(kind) => {
+                                            if let Some(old) = card.take() {
+                                                let _ = DestroyWindow(old.hwnd);
+                                            }
+                                            card = popup::Popup::open(p.monitor, &class, p.anchor, kind).ok();
+                                            card_seen = None;
+                                        }
+                                        Err(why) => {
+                                            d.note = why;
+                                            d.shelf_open = true;
+                                        }
+                                    },
+                                    Some(PIN) => {
+                                        for f in files {
+                                            reload |= add_app(&mut sh.config, &f.to_string_lossy());
+                                        }
+                                    }
+                                    Some(what) => {
+                                        for f in files.iter().cloned() {
+                                            match what {
+                                                DISCORD => dl::shrink(f, sh.jobs.clone()),
+                                                CUT_OUT => dl::cut_out(f, sh.jobs.clone()),
+                                                TO_MP3 => dl::convert(f, "mp3", sh.jobs.clone()),
+                                                TO_WAV => dl::convert(f, "wav", sh.jobs.clone()),
+                                                TO_GIF => dl::convert(f, "gif", sh.jobs.clone()),
+                                                TO_JPG => dl::convert(f, "jpg", sh.jobs.clone()),
+                                                _ => dl::convert(f, "png", sh.jobs.clone()),
+                                            }
+                                        }
+                                        // Le volet montre l'avancement et le résultat, à glisser où tu veux.
+                                        d.shelf_open = true;
+                                    }
+                                    None => {}
+                                }
+                            }
                             popup::Kind::Tray(list) => {
                                 if let Some(icon) = list.get(i) {
                                     let _ = ShowWindow(p.hwnd, SW_HIDE);
@@ -1532,6 +1986,39 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                                     windows_by_exe().into_iter().filter(|w| belongs(a, &w.1, &w.2)).map(|w| w.0).collect()
                                 };
                                 match id {
+                                    400 => {
+                                        fetch_code();
+                                        if let Some(old) = card.take() {
+                                            let _ = DestroyWindow(old.hwnd);
+                                        }
+                                        card = popup::Popup::open(p.monitor, &class, p.anchor, popup::Kind::Note(SEARCHING.into())).ok();
+                                        card_seen = None;
+                                    }
+                                    401 => match sh.items.iter().find(|a| a.exe.eq_ignore_ascii_case("claude.exe")) {
+                                        Some(a) => activate(a),
+                                        None => open("https://claude.ai"),
+                                    },
+                                    402 => open(&home().join("courrier.exe").to_string_lossy()),
+                                    300..=399 => {
+                                        claude::ask(id - 300, asked.1.clone());
+                                        // Le texte reprend la main tout de suite : la réponse s'y collera.
+                                        let _ = SetForegroundWindow(asked.0);
+                                        if let Some(old) = card.take() {
+                                            let _ = DestroyWindow(old.hwnd);
+                                        }
+                                        card = popup::Popup::open(p.monitor, &class, p.anchor, popup::Kind::Note(WORKING.into())).ok();
+                                        card_seen = None;
+                                    }
+                                    10 => {
+                                        for (app, title) in last_time(&reprise) {
+                                            let files = recents::of(&app, &[]);
+                                            let pinned = sh.items.iter().find(|a| app.to_lowercase().ends_with(&format!("\\{}", a.exe.to_lowercase())));
+                                            match resume::project(&title, files.iter().map(|f| f.name.as_str())) {
+                                                Some(i) => recents::open(&files[i], &app),
+                                                None => open(pinned.map(|a| a.path.as_str()).unwrap_or(&app)),
+                                            }
+                                        }
+                                    }
                                     1 => {
                                         if let Some(i) = app.filter(|&i| i < sh.config.apps.len()) {
                                             sh.config.apps.remove(i);
@@ -1562,6 +2049,11 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                                     7 => keys(&[VK_LWIN, VIRTUAL_KEY(b'D' as u16)]),
                                     8 => open("ms-settings:"),
                                     9 => quit = true,
+                                    n if n >= 200 => {
+                                        if let (Some(a), Some(f)) = (&chosen, recent.get(n - 200)) {
+                                            recents::open(f, &a.path);
+                                        }
+                                    }
                                     n if n >= 100 => {
                                         if let Some(&w) = open_windows().get(n - 100) {
                                             if IsIconic(w).as_bool() {
@@ -1688,6 +2180,14 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                             Act::Screen(n) => p.toggle_screen(n),
                             Act::Boot(n) => p.toggle_boot(n),
                             Act::Install(n) => tools::install(n),
+                            Act::Mails => open(&home().join("courrier.exe").to_string_lossy()),
+                            Act::Chat => {
+                                close = true;
+                                if let Some(d) = docks.iter().find(|d| d.monitor == p.monitor) {
+                                    let anchor = d.above(d.bubble.r, c.size);
+                                    popup = popup::Popup::open(d.monitor, &class, anchor, popup::Kind::Chat(chat::Chat::open())).ok().map(|p| (p, None));
+                                }
+                            }
                             Act::Size(n) => (c.size, reload) = (n, true),
                             Act::Delay(n) => (c.delay, reload) = (n, true),
                             Act::Remove(i) if i < c.apps.len() => {
@@ -1717,6 +2217,13 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                                     Flag::Tray => &mut c.tray,
                                     Flag::Follow => &mut c.follow,
                                     Flag::Discord => &mut c.discord,
+                                    Flag::Bubble => &mut c.bubble,
+                                    Flag::Ask => &mut c.ask,
+                                    Flag::DropMenu => &mut c.drop_menu,
+                                    Flag::Capture => &mut c.capture,
+                                    Flag::Sensors => &mut c.sensors,
+                                    Flag::Calls => &mut c.calls,
+                                    Flag::Resume => &mut c.resume,
                                 };
                                 *v = !*v;
                                 reload = true;
@@ -1753,6 +2260,27 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
             match e {
                 Event::Move(x, y) => {
                     d.mouse = Some((x, y));
+                    // Tirer une appli épinglée pour la changer de place
+                    if let Some((sx, sy, Zone::App(from))) = d.down {
+                        let pinned = sh.config.apps.len();
+                        if from < pinned && (dragging || (x - sx).abs() > 8.0) {
+                            dragging = true;
+                            let r = d.slot(&sh.config, from + 2);
+                            if let Zone::App(to) = d.zone(&sh, x, (r.top + r.bottom) / 2.0) {
+                                if to != from && to < pinned {
+                                    shift(&mut sh.config.apps, from, to);
+                                    shift(&mut sh.items, from, to);
+                                    d.down = Some((sx, sy, Zone::App(to)));
+                                    for d in &mut docks {
+                                        shift(&mut d.icons, from, to);
+                                        shift(&mut d.hover, from, to);
+                                        d.dirty = true;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     // Tirer un fichier de l'étagère vers une autre appli
                     if let Some((sx, sy, Zone::File(i))) = d.down {
                         if (x - sx).abs() + (y - sy).abs() > 6.0 {
@@ -1766,10 +2294,24 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                     }
                 }
                 Event::Leave => d.mouse = None,
+                Event::Up(..) if dragging => {
+                    dragging = false;
+                    d.down = None;
+                    save(&sh.config);
+                }
                 Event::Down(x, y) => d.down = Some((x, y, d.zone(&sh, x, y))),
                 Event::Wheel(x, y, delta) => {
                     if d.zone(&sh, x, y) == Zone::Status(5) {
                         keys(&[if delta > 0 { VK_VOLUME_UP } else { VK_VOLUME_DOWN }]);
+                    }
+                }
+                // Clic molette sur une appli : une nouvelle fenêtre.
+                Event::Middle(x, y) => {
+                    if let Zone::App(i) = d.zone(&sh, x, y) {
+                        if let Some(a) = sh.items.get(i) {
+                            preview::hide();
+                            open(&a.path);
+                        }
                     }
                 }
                 // Clic droit sur le son : le mélangeur aussi.
@@ -1783,6 +2325,16 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                         continue;
                     }
                     match z {
+                        // La bulle ouvre la discussion avec Claude.
+                        Zone::Claude => {
+                            if popup.is_none() && popup_closed.elapsed() > Duration::from_millis(250) {
+                                let anchor = d.above(d.bubble.r, sh.config.size);
+                                preview::hide();
+                                d.g.close_capture();
+                                popup = popup::Popup::open(d.monitor, &class, anchor, popup::Kind::Chat(chat::Chat::open())).ok().map(|p| (p, None));
+                                d.mouse = None;
+                            }
+                        }
                         Zone::Start => {
                             if menu_open.is_none() && menu_closed.elapsed() > Duration::from_millis(250) {
                                 d.g.close_capture();
@@ -1887,6 +2439,10 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                                 list.push(choice(100 + n, "\u{E737}", title));
                             }
                             let running = !list.is_empty();
+                            recent = recents::of(&a.path, &windows_by_exe().into_iter().filter(|w| belongs(a, &w.1, &w.2)).map(|w| (w.0, w.2)).collect::<Vec<_>>());
+                            for (n, f) in recent.iter().enumerate() {
+                                list.push(choice(200 + n, "\u{E8A5}", f.name.clone()));
+                            }
                             list.push(choice(4, "\u{E8A7}", if running { "Nouvelle fenêtre".into() } else { format!("Ouvrir {}", a.name) }));
                             if i < sh.config.apps.len() {
                                 list.push(choice(1, "\u{E77A}", "Retirer de la barre".into()));
@@ -1898,7 +2454,17 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                             }
                             (d.above(d.slot(&sh.config, i + 2), sh.config.size), Some(i))
                         }
+                        Zone::Claude => {
+                            list.push(choice(400, "\u{E8D7}", "Récupérer mon code".into()));
+                            list.push(choice(401, "\u{E8BD}", "Ouvrir l'appli Claude".into()));
+                            list.push(choice(402, "\u{E715}", "Ouvrir mes mails".into()));
+                            (d.above(d.bubble.r, sh.config.size), None)
+                        }
                         _ => {
+                            match if sh.config.resume { last_time(&reprise).len() } else { 0 } {
+                                0 => {}
+                                n => list.push(choice(10, "\u{E81C}", format!("Reprendre où tu en étais ({n})"))),
+                            }
                             list.push(choice(2, "\u{E713}", "Réglages de la barre".into()));
                             list.push(choice(6, "\u{E9D9}", "Gestionnaire des tâches".into()));
                             list.push(choice(7, "\u{E7FB}", "Afficher le bureau".into()));
@@ -1915,6 +2481,16 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 }
                 Event::Drop(x, y, files) => {
                     let zone = d.zone(&sh, x, y);
+                    // Lâché sur la bulle : ça part dans la discussion.
+                    if zone == Zone::Claude {
+                        let mut chat = chat::Chat::open();
+                        chat.add(files.iter().map(PathBuf::from).collect());
+                        let anchor = d.above(d.bubble.r, sh.config.size);
+                        preview::hide();
+                        d.g.close_capture();
+                        popup = popup::Popup::open(d.monitor, &class, anchor, popup::Kind::Chat(chat)).ok().map(|p| (p, None));
+                        continue;
+                    }
                     // Sur le volet ou son icône : on traite le fichier. Ailleurs sur la barre : on l'épingle.
                     if zone == Zone::Shelf || (d.shelf_open && inside(d.panel.r, x, y)) {
                         for f in files {
@@ -1925,15 +2501,24 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                             }
                         }
                         d.shelf_open = true;
-                    } else {
+                    } else if !sh.config.drop_menu || files.iter().all(|f| pins(f)) {
                         for f in files {
                             reload |= add_app(&mut sh.config, &f);
                         }
+                    } else {
+                        // Un document, une image, une vidéo : la barre demande ce qu'on en fait.
+                        let list: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+                        let r = rect(x - 1.0, 0.0, 2.0, 2.0);
+                        let anchor = d.above(r, sh.config.size);
+                        preview::hide();
+                        d.g.close_capture();
+                        popup = popup::Popup::open(d.monitor, &class, anchor, popup::Kind::Offer(offers(&list), list)).ok().map(|p| (p, None));
+                        d.mouse = None;
                     }
                 }
                 Event::Quit => quit = true,
                 Event::Reveal => shown = reveal(&docks, shown),
-                Event::Char(_) | Event::Key(_) | Event::Unfocus => {}
+                Event::Char(_) | Event::Key(_) | Event::Unfocus | Event::Ask => {}
             }
         }
         if update::READY.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -1955,6 +2540,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
             }
         }
         if quit {
+            agent::stop_all();
             for d in &docks {
                 reserve(d.hwnd, d.area, 0, false);
             }
@@ -1963,6 +2549,9 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         }
         if reload {
             save(&sh.config);
+            if shot.is_none() {
+                shortcut(docks[0].hwnd, sh.config.ask);
+            }
             sh.items = items(&sh.config.apps, &[], &windows_by_exe());
             for d in &mut docks {
                 d.reload(&sh.config, &sh.items);
@@ -1973,7 +2562,9 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         }
 
         // Deux fois par seconde : applis ouvertes, heure, fichiers, plein écran.
-        if slow.elapsed().as_millis() > 500 {
+        // Barre rangée : une fois par seconde suffit.
+        let every = if docks.iter().all(|d| d.hidden || d.slide == 1.0) { 1000 } else { 500 };
+        if slow.elapsed().as_millis() > every {
             slow = Instant::now();
             if battery_read.elapsed() > Duration::from_secs(60) {
                 battery_read = Instant::now();
@@ -1981,6 +2572,16 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
             }
             if shown.is_some() && capturing(true) {
                 shown = reveal(&docks, shown);
+            }
+            if let Some(path) = shots.fresh().filter(|_| shot.is_none() && sh.config.capture) {
+                let sending = card.as_ref().is_some_and(|c| !matches!(c.kind, popup::Kind::Shot(_)));
+                if let Some(d) = docks.iter().find(|d| !d.hidden && !sending) {
+                    if let Some(old) = card.take() {
+                        let _ = DestroyWindow(old.hwnd);
+                    }
+                    let anchor = d.above(d.status.r, sh.config.size);
+                    card = popup::Popup::open(d.monitor, &class, anchor, popup::Kind::Shot(path)).ok();
+                }
             }
             let open_now = windows_by_exe();
             let front_window = GetForegroundWindow();
@@ -1998,8 +2599,46 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                     d.dirty = true;
                 }
             }
+            let waiting = if sh.config.calls { signs::calling() } else { Vec::new() };
+            let calling: HashSet<String> = open_now.iter().filter(|w| waiting.contains(&w.0)).map(|w| w.1.clone()).collect();
+            // Lire le registre coûte quelques millisecondes : toutes les trois secondes suffit.
+            let watched = if !sh.config.sensors {
+                Default::default()
+            } else if watched_at.elapsed() > Duration::from_secs(3) {
+                watched_at = Instant::now();
+                signs::watched()
+            } else {
+                sh.watched.clone()
+            };
             let running: HashSet<String> = open_now.into_iter().map(|w| w.1).collect();
-            let (time, lang) = (clock(), language());
+            let (mut time, lang) = (clock(), language());
+            // Le minuteur prend la place de la date ; à la fin il sonne et la barre sort.
+            let mut alarm = calc::ALARM.lock().unwrap();
+            if let Some(end) = *alarm {
+                let left = end.saturating_duration_since(Instant::now()).as_secs();
+                if left > 0 {
+                    time.1 = format!("\u{23f1} {}:{:02}", left / 60, left % 60);
+                } else {
+                    time.1 = "Fini !".into();
+                    if end.elapsed() > Duration::from_secs(20) {
+                        *alarm = None;
+                    } else if sh.time.1 != time.1 {
+                        for _ in 0..3 {
+                            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
+                        }
+                        docks.iter_mut().for_each(|d| d.used = Instant::now());
+                    }
+                }
+            }
+            drop(alarm);
+            // Une appli vient d'appeler : la barre cachée sort pour le montrer.
+            if signs::CALLED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                docks.iter_mut().for_each(|d| d.used = Instant::now());
+            }
+            if calling != sh.calling || watched != sh.watched {
+                (sh.calling, sh.watched) = (calling, watched);
+                docks.iter_mut().for_each(|d| d.dirty = true);
+            }
             let look = look_of(&sh.config);
             let changed = running != sh.running || time != sh.time || lang != sh.lang;
             (sh.running, sh.time, sh.lang) = (running, time, lang);
@@ -2052,7 +2691,9 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
             let held = menu_open.as_ref().is_some_and(|m| m.monitor == d.monitor)
                 || popup.as_ref().is_some_and(|p| p.0.monitor == d.monitor)
                 || (preview::open() && shown_for.is_some_and(|s| s.0 == n))
-                || tray::OPEN.load(std::sync::atomic::Ordering::SeqCst) && d.slide < 0.5;
+                || tray::OPEN.load(std::sync::atomic::Ordering::SeqCst) && d.slide < 0.5
+                // Un message, une capture, un QR code : la barre reste avec eux.
+                || card.as_ref().is_some_and(|c| c.monitor == d.monitor);
             d.animating = d.step(&sh, dt, held);
             let wants = d.shelf_open || d.open > 0.01;
             if wants != d.shaped {
@@ -2076,9 +2717,19 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 d.dirty = shot.is_some();
             }
         }
+        // Au repos depuis un moment : on rend la mémoire à Windows. Elle revient toute seule à l'usage.
+        if !calm {
+            rested = Some(Instant::now());
+        } else if rested.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) {
+            rested = None;
+            for d in &docks {
+                d.g.trim();
+            }
+            gfx::release_memory();
+        }
         // Une image par rafraîchissement de l'écran pendant les animations.
         anim::tick();
-        if anim::active() || docks.iter().any(|d| d.animating) {
+        if anim::active() || gliding || docks.iter().any(|d| d.animating) {
             let _ = DwmFlush();
         }
         if let Some(p) = panel.as_mut() {
@@ -2184,10 +2835,117 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 if !sh.config.discord {
                     p.g.grab();
                 }
+                // La discussion ne se redessine que quand elle change.
+                let over = p.over;
+                let still = match &mut p.kind {
+                    popup::Kind::Chat(chat) => !chat.changed(over) && sh.config.discord,
+                    _ => false,
+                };
                 match &shot {
                     Some(path) if capture => p.draw(Some(&path.replace(".png", "-menu-barre.png")))?,
+                    _ if still => {}
                     _ => p.draw(None)?,
                 }
+            }
+        }
+
+        // Claude a fini, ou attend ton accord, alors que la discussion est fermée : un mot au-dessus de la barre.
+        let notice = agent::NOTICE.lock().unwrap().take();
+        if let Some(said) = notice {
+            if !popup.as_ref().is_some_and(|(p, _)| matches!(p.kind, popup::Kind::Chat(_))) {
+                let place = card.take().map(|old| {
+                    let place = (old.monitor, old.anchor);
+                    let _ = DestroyWindow(old.hwnd);
+                    place
+                });
+                if let Some((monitor, anchor)) = place.or_else(|| docks.first().map(|d| (d.monitor, d.above(d.bubble.r, sh.config.size)))) {
+                    card = popup::Popup::open(monitor, &class, anchor, popup::Kind::Note(said)).ok();
+                }
+                card_seen = None;
+            }
+        }
+
+        // Le code trouvé dans les mails : il est copié, prêt à coller.
+        let found = CODE.lock().unwrap().take();
+        if let Some(found) = found {
+            let said = match found {
+                Ok((code, from)) if claude::write_clipboard(&code) => format!("Code {code} copié ({})", from.chars().take(28).collect::<String>()),
+                Ok((code, _)) => format!("Ton code : {code}"),
+                Err(why) => why,
+            };
+            let place = card.take().map(|old| {
+                let place = (old.monitor, old.anchor);
+                let _ = DestroyWindow(old.hwnd);
+                place
+            });
+            if let Some((monitor, anchor)) = place.or_else(|| docks.iter().find(|d| !d.hidden).map(|d| (d.monitor, d.above(d.bubble.r, sh.config.size)))) {
+                card = popup::Popup::open(monitor, &class, anchor, popup::Kind::Note(said)).ok();
+            }
+            card_seen = None;
+        }
+        // La réponse de Claude : elle remplace la sélection, si tu n'es pas passé à autre chose.
+        let answer = claude::ANSWER.lock().unwrap().take();
+        if let Some(answer) = answer {
+            let said = match answer {
+                Ok(text) if claude::write_clipboard(&text) => {
+                    if GetForegroundWindow() == asked.0 {
+                        claude::ctrl(b'V');
+                        "C'est remplacé".to_string()
+                    } else {
+                        "C'est prêt : colle avec Ctrl+V".to_string()
+                    }
+                }
+                Ok(_) => "Impossible d'utiliser le presse-papiers".to_string(),
+                Err(why) => why,
+            };
+            if let Some(old) = card.take() {
+                let monitor = old.monitor;
+                let anchor = old.anchor;
+                let _ = DestroyWindow(old.hwnd);
+                card = popup::Popup::open(monitor, &class, anchor, popup::Kind::Note(said)).ok();
+            } else if let Some(d) = docks.iter().find(|d| !d.hidden) {
+                card = popup::Popup::open(d.monitor, &class, d.above(d.status.r, sh.config.size), popup::Kind::Note(said)).ok();
+            }
+            card_seen = None;
+        }
+        if shot.is_none() && sh.config.resume && noted.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            noted = Some(Instant::now());
+            resume::note(&reprise, open_apps().into_iter().map(|(app, title)| resume::Open { app, title }).collect());
+        }
+
+        if let Some(p) = card.as_mut() {            // Dix secondes, et tant que la souris est dessus.
+            let phone = matches!(p.kind, popup::Kind::Phone(..));
+            if p.over.is_some() && !phone {
+                p.opened = Instant::now();
+            }
+            // Le QR code reste cinq minutes, puis le serveur s'arrête avec la carte.
+            let life = match &p.kind {
+                popup::Kind::Phone(..) => 300,
+                popup::Kind::Note(text) if text == WORKING || text == SEARCHING => 70,
+                popup::Kind::Note(_) => 6,
+                _ => 10,
+            };
+            if p.close || p.opened.elapsed() > Duration::from_secs(life) {
+                if let Some(mut gone) = card.take() {
+                    // Et ils partent ensemble, sauf si la souris est sur la barre.
+                    for d in docks.iter_mut().filter(|d| d.monitor == gone.monitor) {
+                        d.used = Instant::now().checked_sub(Duration::from_secs(3600)).unwrap_or(d.used);
+                    }
+                    gone.g.close_capture();
+                    anim::close(gone.hwnd, Box::new(gone));
+                }
+            } else {
+                let seen = match &p.kind {
+                    popup::Kind::Phone(share, _) => Some((p.over, share.received.load(std::sync::atomic::Ordering::SeqCst))),
+                    popup::Kind::Note(_) => Some((None, false)),
+                    _ => None,
+                };
+                match &shot {
+                    Some(path) if capture => p.draw(Some(&path.replace(".png", "-capture.png")))?,
+                    _ if seen.is_some() && seen == card_seen => {}
+                    _ => p.draw(None)?,
+                }
+                card_seen = seen;
             }
         }
 
@@ -2195,7 +2953,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
         let under = docks.iter().enumerate().find_map(|(n, d)| match d.over {
-            Zone::App(i) if d.mouse.is_some() => Some((n, i)),
+            Zone::App(i) if d.mouse.is_some() && !dragging => Some((n, i)),
             _ => None,
         });
         if popup.is_some() || menu_open.is_some() || panel.is_some() {

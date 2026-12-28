@@ -1,4 +1,5 @@
 //! Le menu Démarrer : tes applis, la recherche d'applis et de fichiers, et l'alimentation.
+use crate::calc::Order;
 use crate::gfx::{color, rect, wide, Gfx, Pane};
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
@@ -15,6 +16,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::core::Interface;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
@@ -44,7 +47,8 @@ pub enum Act {
     /// 0 verrouiller, 1 veille, 2 redémarrer, 3 éteindre
     Power(usize),
     Place(usize),
-    /// Ligne du clic droit : 0 ouvrir, 1 montrer dans l'explorateur, 2 épingler
+    /// Ligne du clic droit : 0 ouvrir, 1 emplacement, 2 épingler, 3 administrateur,
+    /// 4 ouvrir avec, 5 copier le fichier, 6 copier le chemin, 7 propriétés, 8 désinstaller
     Menu(usize),
     Nothing,
 }
@@ -52,6 +56,75 @@ pub enum Act {
 /// Un vrai fichier sur le disque (pas une appli du magasin Windows).
 fn on_disk(path: &str) -> bool {
     !path.starts_with("shell:") && std::path::Path::new(path).exists()
+}
+
+/// Une ligne qui n'est ni une appli ni un fichier : un calcul, une recherche internet.
+fn virtual_line(path: &str) -> bool {
+    path.starts_with("calc:") || path.starts_with("order:") || path.starts_with("https://")
+}
+
+fn obey(order: &str) {
+    let Some((what, minutes)) = order.split_once(':') else { return };
+    let minutes: u64 = minutes.parse().unwrap_or(0);
+    let shutdown = |args: &[&str]| {
+        let _ = Command::new("shutdown.exe").args(args).creation_flags(0x0800_0000).spawn();
+    };
+    match what {
+        "timer" => *crate::calc::ALARM.lock().unwrap() = (minutes > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(minutes * 60)),
+        "off" => shutdown(&["/s", "/t", &(minutes * 60).to_string()]),
+        _ => shutdown(&["/a"]),
+    }
+}
+
+/// Proposer « administrateur » : les programmes et les applis de bureau (pas celles du magasin).
+fn can_elevate(path: &str) -> bool {
+    if path.starts_with("shell:AppsFolder\\") {
+        return !path.contains('!');
+    }
+    let low = path.to_lowercase();
+    on_disk(path) && [".exe", ".lnk", ".bat", ".cmd", ".msi"].iter().any(|e| low.ends_with(e))
+}
+
+unsafe fn elevated(path: &str) {
+    let (verb, file) = (wide("runas"), wide(path));
+    // Refuser la demande de Windows ne fait simplement rien.
+    ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()), None, None, SW_SHOWNORMAL);
+}
+
+unsafe fn open_with(path: &str) {
+    let file = wide(path);
+    let info = OPENASINFO { pcszFile: PCWSTR(file.as_ptr()), pcszClass: PCWSTR::null(), oaifInFlags: OAIF_EXEC };
+    let _ = SHOpenWithDialog(None, &info);
+}
+
+unsafe fn properties(path: &str) {
+    let file = wide(path);
+    let _ = SHObjectProperties(None, SHOP_FILEPATH, PCWSTR(file.as_ptr()), None);
+}
+
+/// Un fichier tel que « Coller » l'attend dans l'explorateur (liste de fichiers de Windows).
+fn file_list(path: &str) -> Vec<u8> {
+    // en-tête : début de la liste, point (x, y), zone, texte en 16 bits
+    let mut out: Vec<u8> = [20u32, 0, 0, 0, 1].iter().flat_map(|n| n.to_le_bytes()).collect();
+    out.extend(path.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
+    out
+}
+
+/// `format` : 13 = texte, 15 = fichiers.
+unsafe fn copy(format: u32, bytes: &[u8]) {
+    if OpenClipboard(None).is_err() {
+        return;
+    }
+    let _ = EmptyClipboard();
+    if let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+        let to = GlobalLock(memory) as *mut u8;
+        if !to.is_null() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+            let _ = GlobalUnlock(memory);
+            let _ = SetClipboardData(format, HANDLE(memory.0));
+        }
+    }
+    let _ = CloseClipboard();
 }
 
 /// Ouvre le dossier du fichier, avec le fichier sélectionné.
@@ -281,7 +354,7 @@ unsafe fn recent() -> Vec<Entry> {
 }
 
 /// Prend le clavier, même quand une autre appli était devant.
-unsafe fn focus(hwnd: HWND) {
+pub unsafe fn focus(hwnd: HWND) {
     let _ = SetForegroundWindow(hwnd);
     let front = GetForegroundWindow();
     if front != hwnd {
@@ -503,7 +576,7 @@ impl Menu {
     pub fn options(&mut self, x: f32, y: f32) {
         self.context = None;
         self.held = None;
-        self.context = self.under(x, y).map(|p| (x, y, p));
+        self.context = self.under(x, y).filter(|p| !virtual_line(p)).map(|p| (x, y, p));
     }
 
     pub fn press(&mut self, x: f32, y: f32) {
@@ -553,6 +626,22 @@ impl Menu {
             apps.push(Entry { name: name.to_string(), path: path.clone(), detail: folder.to_string() });
         }
         apps.truncate(8);
+        let typed = self.query.trim();
+        if let Some(order) = crate::calc::order(typed) {
+            let (name, path, detail) = match order {
+                Order::Timer(0) => ("Arrêter le minuteur".to_string(), "order:timer:0".to_string(), "Entrée pour arrêter"),
+                Order::Timer(m) => (format!("Minuteur de {m} min"), format!("order:timer:{m}"), "Entrée pour lancer : le temps restant s'affiche sous l'heure"),
+                Order::Off(m) => (format!("Éteindre le PC dans {m} min"), format!("order:off:{m}"), "Les applis seront fermées. Pour changer d'avis : « annuler extinction »"),
+                Order::KeepOn => ("Annuler l'extinction".to_string(), "order:keep:0".to_string(), "Entrée pour annuler"),
+            };
+            apps.insert(0, Entry { name, path, detail: detail.into() });
+            apps.truncate(8);
+        } else if let Some(value) = crate::calc::compute(typed) {
+            apps.insert(0, Entry { name: format!("= {value}"), path: format!("calc:{value}"), detail: "Entrée pour copier le résultat".into() });
+            apps.truncate(8);
+        } else if apps.is_empty() && !typed.is_empty() {
+            apps.push(Entry { name: format!("Chercher « {typed} » sur internet"), path: crate::calc::web(typed), detail: "Internet".into() });
+        }
         apps
     }
 
@@ -575,7 +664,13 @@ impl Menu {
 
     fn open_item(&mut self, i: usize) {
         if let Some(e) = self.shown().get(i) {
-            unsafe { crate::open(&e.path) };
+            if let Some(value) = e.path.strip_prefix("calc:") {
+                unsafe { copy(13, &value.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>()) };
+            } else if let Some(order) = e.path.strip_prefix("order:") {
+                obey(order);
+            } else {
+                unsafe { crate::open(&e.path) };
+            }
             self.close = true;
         }
     }
@@ -592,7 +687,19 @@ impl Menu {
                     reveal(&path);
                     self.close = true;
                 },
-                Act::Menu(_) => self.toggle(path),
+                Act::Menu(2) => self.toggle(path),
+                Act::Menu(n) => unsafe {
+                    match n {
+                        3 => elevated(&path),
+                        4 => open_with(&path),
+                        5 => copy(15, &file_list(&path)),
+                        6 => copy(13, &path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>()),
+                        // La page des applis de Windows : c'est là que la désinstallation se confirme.
+                        8 => crate::open("ms-settings:appsfeatures"),
+                        _ => properties(&path),
+                    }
+                    self.close = true;
+                },
                 // cliquer à côté ferme seulement le petit menu
                 _ => {}
             }
@@ -809,7 +916,15 @@ impl Menu {
                 if self.selected == i {
                     g.fill(rect(r.left + 2.0, r.top + 16.0, 3.0, 26.0), 1.5, accent);
                 }
-                if let Some(b) = &icons[i] {
+                if virtual_line(&e.path) {
+                    let glyph = match e.path.split(':').next() {
+                        Some("calc") => "\u{E8EF}",
+                        Some("order") if e.path.starts_with("order:timer") => "\u{E916}",
+                        Some("order") => "\u{E7E8}",
+                        _ => "\u{E774}",
+                    };
+                    g.glyph(glyph, rect(r.left + 14.0, r.top + 9.0, 40.0, 40.0), 20.0, white(0.9));
+                } else if let Some(b) = &icons[i] {
                     g.image(b, rect(r.left + 14.0, r.top + 9.0, 40.0, 40.0));
                 }
                 g.text(&short(&e.name, 68), rect(r.left + 68.0, r.top + 9.0, W - 150.0, 22.0), 13.5, false, false, white(0.96));
@@ -865,11 +980,24 @@ impl Menu {
         if let Some((x, y, path)) = &self.context {
             let pinned = self.choices.pins.contains(path);
             let mut lines = vec![(0, "\u{E8E5}", "Ouvrir")];
+            if can_elevate(path) {
+                lines.push((3, "\u{E7EF}", "Ouvrir en tant qu'administrateur"));
+            }
             if on_disk(path) {
-                lines.push((1, "\u{E838}", "Ouvrir dans l'explorateur"));
+                if std::path::Path::new(path).is_file() && !can_elevate(path) {
+                    lines.push((4, "\u{E7AC}", "Ouvrir avec…"));
+                }
+                lines.push((1, "\u{E838}", "Ouvrir l'emplacement du fichier"));
+                lines.push((5, "\u{E8C8}", "Copier"));
+                lines.push((6, "\u{E71B}", "Copier le chemin"));
+                lines.push((7, "\u{E946}", "Propriétés"));
+            }
+            let low = path.to_lowercase();
+            if path.starts_with("shell:AppsFolder\\") || low.ends_with(".exe") || low.ends_with(".lnk") {
+                lines.push((8, "\u{E74D}", "Désinstaller…"));
             }
             lines.push((2, if pinned { "\u{E77A}" } else { "\u{E718}" }, if pinned { "Détacher" } else { "Épingler" }));
-            let (w, h) = (246.0, lines.len() as f32 * 36.0 + 12.0);
+            let (w, h) = (276.0, lines.len() as f32 * 36.0 + 12.0);
             let (x, y) = (x.min(W - w - 8.0), y.min(H - h - 8.0));
             let back = rect(x, y, w, h);
             g.fill(back, 12.0, color(0.11, 0.115, 0.14, 0.98));
@@ -894,5 +1022,25 @@ impl Menu {
             None => self.g.end(),
         }
         Ok(())
+    }
+}
+#[cfg(test)]
+mod clic_droit {
+    use super::*;
+
+    #[test]
+    fn un_fichier_copie_est_une_liste_de_fichiers_windows() {
+        let bytes = file_list("C:\\a.txt");
+        assert_eq!(bytes[..4], 20u32.to_le_bytes()[..]);
+        assert_eq!(bytes[16..20], 1u32.to_le_bytes()[..]);
+        assert_eq!(bytes.len(), 20 + ("C:\\a.txt".len() + 2) * 2);
+        assert!(bytes.ends_with(&[0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn administrateur_seulement_pour_ce_qui_se_lance() {
+        assert!(can_elevate("shell:AppsFolder\\{6D809377}\\Notepad++\\notepad++.exe"));
+        assert!(!can_elevate("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(!can_elevate("shell:Downloads"));
     }
 }

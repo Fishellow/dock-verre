@@ -220,6 +220,97 @@ pub fn convert(source: PathBuf, format: &'static str, jobs: Jobs) {
     });
 }
 
+/// La limite d'envoi de Discord sans abonnement.
+const DISCORD: u64 = 10 * 1024 * 1024;
+
+/// Débit d'image (kbit/s) et hauteur maximale pour tenir sous la limite ; rien si c'est trop long.
+fn budget(seconds: f32) -> Option<(u32, u32)> {
+    let video = (DISCORD as f32 * 0.93 * 8.0 / 1000.0 / seconds.max(1.0) - 96.0).min(12_000.0) as u32;
+    let height = match video {
+        0..=59 => return None,
+        60..=599 => 480,
+        600..=1999 => 720,
+        _ => 1080,
+    };
+    Some((video, height))
+}
+
+/// Réduit une vidéo jusqu'à ce que Discord l'accepte.
+pub fn shrink(source: PathBuf, jobs: Jobs) {
+    let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = source.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let index = job(format!("{name} → Discord"), &jobs);
+    std::thread::spawn(move || {
+        if std::fs::metadata(&source).is_ok_and(|m| m.len() <= DISCORD) {
+            return finish(&jobs, index, Some("Elle passe déjà sur Discord (moins de 10 Mo)".into()));
+        }
+        let ffmpeg = || {
+            let mut c = Command::new(crate::tools::find("ffmpeg.exe").unwrap_or_else(|| "ffmpeg.exe".into()));
+            c.args(["-hide_banner", "-nostdin"]).stdout(Stdio::null()).stderr(Stdio::piped()).creation_flags(0x0800_0000);
+            c
+        };
+        let Ok(probe) = ffmpeg().arg("-i").arg(&source).output() else { return finish(&jobs, index, Some("ffmpeg introuvable".into())) };
+        let total = String::from_utf8_lossy(&probe.stderr).lines().find_map(|l| l.trim().strip_prefix("Duration:").and_then(|d| d.split(',').next()).and_then(seconds)).unwrap_or(0.0);
+        let Some((mut rate, height)) = budget(total).filter(|_| total > 0.0) else { return finish(&jobs, index, Some("Vidéo illisible ou trop longue pour tenir en 10 Mo".into())) };
+        let out = free(&format!("{stem} Discord"), "mp4");
+        // Deux essais : l'encodeur dépasse parfois un peu la cible.
+        for _ in 0..2 {
+            let mut c = ffmpeg();
+            c.args(["-y", "-progress", "pipe:2", "-i"]).arg(&source);
+            c.args(["-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"]);
+            c.args(["-b:v", &format!("{rate}k"), "-maxrate", &format!("{rate}k"), "-bufsize", &format!("{}k", rate * 2)]);
+            c.args(["-vf", &format!("scale=-2:'min({height},trunc(ih/2)*2)'")]).arg(&out);
+            let Ok(mut child) = c.spawn() else { return finish(&jobs, index, Some("ffmpeg introuvable".into())) };
+            running(&jobs, index, child.id());
+            for line in BufReader::new(child.stderr.take().unwrap()).split(b'\n').map_while(Result::ok) {
+                if let Some(at) = String::from_utf8_lossy(&line).strip_prefix("out_time=").and_then(seconds) {
+                    jobs.lock().unwrap()[index].percent = (at / total * 100.0).min(99.0);
+                }
+            }
+            let ok = child.wait().is_ok_and(|s| s.success());
+            if stopped(&jobs, index) {
+                let _ = std::fs::remove_file(&out);
+                return;
+            }
+            match std::fs::metadata(&out) {
+                Ok(m) if ok && m.len() <= DISCORD => return finish(&jobs, index, None),
+                Ok(_) if ok => rate = rate * 8 / 10,
+                _ => break,
+            }
+        }
+        let _ = std::fs::remove_file(&out);
+        finish(&jobs, index, Some("Impossible de la réduire assez".into()));
+    });
+}
+
+#[cfg(test)]
+mod essais {
+    use super::*;
+
+    #[test]
+    fn budget_discord() {
+        assert_eq!(budget(10.0).map(|b| b.1), Some(1080));
+        assert_eq!(budget(60.0).map(|b| b.1), Some(720));
+        assert_eq!(budget(300.0).map(|b| b.1), Some(480));
+        assert_eq!(budget(3600.0), None);
+    }
+
+    /// Une vraie vidéo de plus de 10 Mo : `VIDEO=… cargo test … vraie_video -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn vraie_video() {
+        let jobs: Jobs = Default::default();
+        shrink(std::env::var("VIDEO").unwrap().into(), jobs.clone());
+        while !jobs.lock().unwrap()[0].done {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert_eq!(jobs.lock().unwrap()[0].error, None);
+        for file in recent(1) {
+            println!("{} : {} octets", file.display(), std::fs::metadata(&file).unwrap().len());
+        }
+    }
+}
+
 /// Enlève le fond d'une image (sansfond.py à côté du programme, tout reste sur le PC).
 /// Charge le modèle de détourage d'avance : la première image passe plus vite.
 pub fn warm() {

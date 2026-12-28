@@ -238,8 +238,11 @@ struct Track {
 
 static TRACK: Mutex<Option<Track>> = Mutex::new(None);
 
-fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
-    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.get().ok()?;
+fn manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+    GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?.get().ok()
+}
+
+fn session(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Option<GlobalSystemMediaTransportControlsSession> {
     let sessions = manager.GetSessions().ok()?;
     let spotify = (0..sessions.Size().ok()?)
         .filter_map(|i| sessions.GetAt(i).ok())
@@ -247,8 +250,8 @@ fn session() -> Option<GlobalSystemMediaTransportControlsSession> {
     spotify.or_else(|| manager.GetCurrentSession().ok())
 }
 
-fn read_track() -> Option<Track> {
-    let s = session()?;
+fn read_track(manager: &GlobalSystemMediaTransportControlsSessionManager) -> Option<Track> {
+    let s = session(manager)?;
     let p = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let playing = s.GetPlaybackInfo().ok()?.PlaybackStatus().ok()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     let cover = (|| {
@@ -277,8 +280,14 @@ fn watch_music() {
     std::thread::spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut last = String::new();
+        // Une seule connexion pour toute la vie du programme : en redemander une chaque seconde
+        // accumule des abonnés côté Windows, et la consommation monte au fil des heures.
+        let mut link = None;
         loop {
-            let t = read_track();
+            if link.is_none() {
+                link = manager();
+            }
+            let t = link.as_ref().and_then(read_track);
             let key = t.as_ref().map(|t| format!("{}|{}|{}|{}", t.title, t.artist, t.playing, t.cover.len())).unwrap_or_default();
             if key != last {
                 last = key;
@@ -330,7 +339,7 @@ unsafe extern "system" fn is_spotify(h: HWND, out: LPARAM) -> BOOL {
 fn command(which: usize) {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if let Some(s) = session() {
+        if let Some(s) = manager().as_ref().and_then(session) {
             let _ = match which {
                 0 => s.TrySkipPreviousAsync().and_then(|a| a.get()),
                 1 => s.TryTogglePlayPauseAsync().and_then(|a| a.get()),
@@ -421,8 +430,12 @@ fn watch_weather() {
     });
 }
 
+/// Le widget « PC » est-il à l'écran ? Sinon inutile de le redessiner toutes les trois secondes.
+static SYSTEM_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 fn watch_system() {
     std::thread::spawn(|| unsafe {
+        let mut rounds = 0u32;
         let ticks = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
         let mut before = (0u64, 0u64);
         loop {
@@ -440,7 +453,11 @@ fn watch_system() {
             if GlobalMemoryStatusEx(&mut m).is_ok() {
                 RAM.store(m.dwMemoryLoad as isize, Ordering::Relaxed);
             }
-            refresh(SYSTEM);
+            // Deux premiers dessins quoi qu'il arrive : les réglages montrent l'aperçu.
+            if rounds < 2 || SYSTEM_SHOWN.load(Ordering::Relaxed) {
+                rounds = rounds.saturating_add(1);
+                refresh(SYSTEM);
+            }
             std::thread::sleep(Duration::from_secs(3));
         }
     });
@@ -617,6 +634,7 @@ struct App {
     until: Option<std::time::Instant>,
     rang: bool,
     stamp: SystemTime,
+    ticks: u64,
 }
 
 static WINDOWS: [AtomicIsize; N] = [const { AtomicIsize::new(0) }; N];
@@ -902,6 +920,7 @@ unsafe fn decode(imaging: &IWICImagingFactory, bytes: &[u8]) -> Option<(i32, i32
 impl App {
     unsafe fn draw(&mut self, i: usize) {
         let kind = self.widgets[i].kind;
+        SYSTEM_SHOWN.store(self.conf.show[SYSTEM], Ordering::Relaxed);
         if kind == DESK && self.listed.elapsed().map_or(true, |d| d.as_secs() >= 5) {
             self.items = desktop();
             self.listed = SystemTime::now();
@@ -1505,6 +1524,12 @@ impl App {
 
     /// Chaque seconde : le minuteur avance et sonne une fois à la fin.
     unsafe fn tick(&mut self) {
+        // Une fois par minute, la mémoire qui ne sert pas retourne à Windows.
+        self.ticks += 1;
+        if self.ticks % 60 == 15 {
+            let me = windows::Win32::System::Threading::GetCurrentProcess();
+            let _ = windows::Win32::System::Threading::SetProcessWorkingSetSize(me, usize::MAX, usize::MAX);
+        }
         let Some(until) = self.until else { return };
         if !self.rang && std::time::Instant::now() >= until {
             self.rang = true;
@@ -1850,7 +1875,7 @@ unsafe fn run(shot: Option<String>) -> windows::core::Result<()> {
         widgets.push(Widget { hwnd, kind, scale, dc, bitmap, bits, size, target, hits: Vec::new(), over: None });
     }
     let first = !home().join("widgets.txt").exists();
-    let mut app = App { factory, write, imaging, widgets, places, items: desktop(), tab: 0, scroll: 0, icons: HashMap::new(), listed: SystemTime::now(), conf, open: false, alpha: 255, writing: None, draft: String::new(), until: None, rang: false, stamp: UNIX_EPOCH };
+    let mut app = App { factory, write, imaging, widgets, places, items: desktop(), tab: 0, scroll: 0, icons: HashMap::new(), listed: SystemTime::now(), conf, open: false, alpha: 255, writing: None, draft: String::new(), until: None, rang: false, stamp: UNIX_EPOCH, ticks: 0 };
 
     if let Some(path) = shot {
         watch_usage();

@@ -4,6 +4,8 @@
 mod gfx;
 #[path = "../glass.rs"]
 mod glass;
+#[path = "../otp.rs"]
+mod otp;
 
 use gfx::{color, rect, wide, Gfx, Pane};
 use std::cell::RefCell;
@@ -493,7 +495,39 @@ impl App {
     }
 }
 
+/// Le code de connexion le plus récent reçu depuis hier : (code, expéditeur).
+fn latest_code() -> Result<(String, String), String> {
+    let (user, password) = saved().ok_or("Connecte d'abord ta boîte dans Courrier")?;
+    let mut s = connect(&user, &password)?;
+    let slow = |_| "Gmail n'a pas répondu, réessaie".to_string();
+    let mails = list(&mut s, "newer_than:1d").map_err(slow)?;
+    for mail in mails.iter().take(8) {
+        // PEEK : le mail reste « non lu ».
+        let fetched = s.uid_fetch(mail.uid.to_string(), "BODY.PEEK[]").map_err(slow)?;
+        let text = fetched
+            .iter()
+            .next()
+            .and_then(|f| f.body())
+            .and_then(|raw| mail_parser::MessageParser::default().parse(raw).and_then(|m| m.body_text(0).map(|t| t.into_owned())))
+            .unwrap_or_default();
+        if let Some(code) = otp::find(&mail.subject, &text) {
+            let _ = s.logout();
+            return Ok((code, mail.from.clone()));
+        }
+    }
+    let _ = s.logout();
+    Err("Aucun code dans tes derniers mails".into())
+}
+
 fn main() {
+    // --code : la barre demande le dernier code ; la réponse part sur la sortie, sans fenêtre.
+    if std::env::args().any(|a| a == "--code") {
+        match latest_code() {
+            Ok((code, from)) => println!("OK\t{code}\t{}", from.replace(['\t', '\n'], " ")),
+            Err(why) => println!("ERR\t{why}"),
+        }
+        return;
+    }
     unsafe {
         let _ = run();
     }
