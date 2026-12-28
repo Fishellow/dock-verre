@@ -406,7 +406,25 @@ unsafe fn open(path: &str) {
 
 /// Cette fenêtre est-elle à cette appli ? (Helium et Chrome ont le même nom de programme.)
 fn belongs(app: &App, exe: &str, full: &str) -> bool {
-    app.exe.to_lowercase() == exe && (exe != "chrome.exe" || full.to_lowercase().contains(&app.name.to_lowercase()))
+    if app.exe.to_lowercase() != exe {
+        return false;
+    }
+    if exe != "chrome.exe" {
+        return true;
+    }
+    // L'appli mène droit au programme : c'est le même ou pas.
+    let (path, full) = (app.path.to_lowercase(), full.to_lowercase());
+    if path.ends_with("\\chrome.exe") {
+        return path == full;
+    }
+    // Un raccourci : son nom doit être dans le dossier. Pas dans « chrome.exe », sinon Chrome prend Helium.
+    let folder = full.rsplit_once('\\').map_or("", |f| f.0).replace('\\', " ");
+    folder.contains(&app.name.to_lowercase())
+}
+
+/// Une de ces fenêtres (chemins complets des programmes) est-elle à cette appli ?
+fn among<'a>(app: &App, mut paths: impl Iterator<Item = &'a String>) -> bool {
+    paths.any(|full| belongs(app, &full.rsplit('\\').next().unwrap_or("").to_lowercase(), full))
 }
 
 unsafe fn activate(app: &App) {
@@ -771,6 +789,7 @@ struct Dock {
 /// Ce que toutes les barres partagent.
 struct Shared {
     config: Config,
+    /// chemins complets des programmes qui ont une fenêtre
     running: HashSet<String>,
     front: String,
     items: Vec<App>,
@@ -781,7 +800,7 @@ struct Shared {
     format: usize,
     time: (String, String),
     lang: &'static str,
-    /// Applis qui t'appellent (nom du programme, en minuscules).
+    /// Applis qui t'appellent (chemin complet du programme).
     calling: HashSet<String>,
     watched: signs::Watched,
 }
@@ -1107,13 +1126,13 @@ impl Dock {
                         g.fill(t, 9.0, white(0.07 * h));
                     }
                     // Elle t'appelle : orange, comme dans la barre de Windows.
-                    if sh.calling.contains(&sh.items[n].exe.to_lowercase()) {
+                    if among(&sh.items[n], sh.calling.iter()) {
                         g.fill(rect(r.left - 4.0, r.top - 4.0, icon + 8.0, icon + 8.0), 10.0, color(1.0, 0.55, 0.12, 0.34));
                         g.fill(rect(t.right - 7.0, t.top - 3.0, 10.0, 10.0), 5.0, color(1.0, 0.55, 0.12, 1.0));
                     }
-                    if sh.running.contains(&sh.items[n].exe.to_lowercase()) {
+                    if among(&sh.items[n], sh.running.iter()) {
                         let x = (r.left + r.right) / 2.0;
-                        let on = sh.front.eq_ignore_ascii_case(&sh.items[n].exe);
+                        let on = among(&sh.items[n], std::iter::once(&sh.front));
                         let half = if on { 7.0 } else { 3.0 } + 2.0 * h;
                         let tint = if on { color(0.36, 0.72, 1.0, 1.0) } else { white(0.75) };
                         g.fill(rect(x - half, self.dock.r.bottom - 4.5, 2.0 * half, 2.6), 1.3, tint);
@@ -1640,7 +1659,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
         return Err(failure.unwrap_or_else(windows::core::Error::from_win32));
     }
     sh.items = items(&sh.config.apps, &[], &windows_by_exe());
-    sh.running = windows_by_exe().into_iter().map(|w| w.1).collect();
+    sh.running = windows_by_exe().into_iter().map(|w| w.2).collect();
     for d in &mut docks {
         d.shelf_open = shelf;
         if let Some(n) = std::env::args().find_map(|a| a.strip_prefix("--mode=").and_then(|n| n.parse::<usize>().ok())) {
@@ -2585,7 +2604,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
             }
             let open_now = windows_by_exe();
             let front_window = GetForegroundWindow();
-            let front = open_now.iter().find(|w| w.0 == front_window).map(|w| w.1.clone()).unwrap_or_default();
+            let front = open_now.iter().find(|w| w.0 == front_window).map(|w| w.2.clone()).unwrap_or_default();
             let list = items(&sh.config.apps, &sh.items, &open_now);
             if list.len() != sh.items.len() || list.iter().zip(&sh.items).any(|(a, b)| a.path != b.path) {
                 sh.items = list;
@@ -2600,7 +2619,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 }
             }
             let waiting = if sh.config.calls { signs::calling() } else { Vec::new() };
-            let calling: HashSet<String> = open_now.iter().filter(|w| waiting.contains(&w.0)).map(|w| w.1.clone()).collect();
+            let calling: HashSet<String> = open_now.iter().filter(|w| waiting.contains(&w.0)).map(|w| w.2.clone()).collect();
             // Lire le registre coûte quelques millisecondes : toutes les trois secondes suffit.
             let watched = if !sh.config.sensors {
                 Default::default()
@@ -2610,7 +2629,7 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
             } else {
                 sh.watched.clone()
             };
-            let running: HashSet<String> = open_now.into_iter().map(|w| w.1).collect();
+            let running: HashSet<String> = open_now.into_iter().map(|w| w.2).collect();
             let (mut time, lang) = (clock(), language());
             // Le minuteur prend la place de la date ; à la fin il sonne et la barre sort.
             let mut alarm = calc::ALARM.lock().unwrap();
@@ -3043,5 +3062,37 @@ mod petit_ecran {
         // portable 1920 à 150 % avec beaucoup d'applis : 1280 points
         let k = super::fit(20, 46.0, 1280.0, 320.0);
         assert!(k < 1.0 && 23.0 * 46.0 * k + 26.0 <= 1280.0 - 320.0 - 20.0);
+    }
+}
+
+#[cfg(test)]
+mod meme_nom_de_programme {
+    use super::{among, belongs, items, App};
+    use windows::Win32::Foundation::HWND;
+
+    const CHROME: &str = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+    const HELIUM: &str = r"C:\Users\a\AppData\Local\imput\Helium\Application\chrome.exe";
+
+    fn app(name: &str, path: &str) -> App {
+        App { name: name.into(), path: path.into(), exe: "chrome.exe".into() }
+    }
+
+    #[test]
+    fn helium_et_chrome_ne_se_melangent_pas() {
+        for chrome in [app("Chrome", CHROME), app("Google Chrome", r"C:\Menu\Google Chrome.lnk"), app("Chrome", r"C:\Menu\Chrome.lnk")] {
+            assert!(belongs(&chrome, "chrome.exe", CHROME) && !belongs(&chrome, "chrome.exe", HELIUM));
+        }
+        for helium in [app("Helium", HELIUM), app("Helium", r"C:\Menu\Helium.lnk")] {
+            assert!(belongs(&helium, "chrome.exe", HELIUM) && !belongs(&helium, "chrome.exe", CHROME));
+        }
+        let ouvert = [HELIUM.to_string()];
+        assert!(!among(&app("Chrome", CHROME), ouvert.iter()) && among(&app("Helium", HELIUM), ouvert.iter()));
+    }
+
+    #[test]
+    fn helium_ouvert_a_sa_place_dans_la_barre() {
+        let open = [CHROME, HELIUM].map(|f| (HWND::default(), "chrome.exe".to_string(), f.to_string()));
+        let list = items(&[app("Chrome", CHROME)], &[], &open);
+        assert_eq!(list.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), [CHROME, HELIUM]);
     }
 }
