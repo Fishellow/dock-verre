@@ -1,5 +1,5 @@
 //! Nos petits menus en verre : le clic droit et les icônes cachées.
-use crate::gfx::{color, rect, wide, Gfx, Pane};
+use crate::gfx::{color, inside, rect, screen, wide, Gfx, Pane};
 use crate::mixer;
 use crate::tray;
 use windows::core::PCWSTR;
@@ -72,16 +72,15 @@ fn measure(kind: &Kind) -> (f32, f32) {
 
 impl Popup {
     pub unsafe fn open(monitor: HMONITOR, class: &[u16], anchor: POINT, kind: Kind) -> windows::core::Result<Popup> {
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (monitor, info) = screen(monitor, anchor);
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let s = dx as f32 / 96.0;
         let m = info.rcMonitor;
         let size = measure(&kind);
         let (w, h) = ((size.0 * s) as i32, (size.1 * s) as i32);
-        let x = (anchor.x - w / 2).clamp(m.left + 8, m.right - w - 8);
-        let y = (anchor.y - h).clamp(m.top + 8, m.bottom - h - 8);
+        let x = inside(anchor.x - w / 2, m.left + 8, m.right - w - 8);
+        let y = inside(anchor.y - h, m.top + 8, m.bottom - h - 8);
         // La capture arrive toute seule : elle ne doit pas prendre le clavier à ce que tu fais.
         let quiet = matches!(kind, Kind::Shot(_) | Kind::Phone(..) | Kind::Note(_));
         let extra = if quiet { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) };

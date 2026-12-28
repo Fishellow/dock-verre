@@ -1,7 +1,7 @@
 //! Rendu : capture de l'écran derrière le dock, plaques de verre (glass.rs), icônes et texte.
 use crate::glass::{Glass, Look, Plate};
 use windows::core::{Interface, Result, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, HWND, RECT, SIZE};
+use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -33,6 +33,23 @@ pub fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
 pub struct Pane {
     pub r: D2D_RECT_F,
     pub radius: f32,
+}
+
+/// L'écran et ses mesures. Après une veille, Windows peut avoir oublié l'ancien numéro d'écran :
+/// on prend alors celui qui est sous `near`, sinon tout serait mesuré à zéro.
+pub unsafe fn screen(monitor: HMONITOR, near: POINT) -> (HMONITOR, MONITORINFO) {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return (monitor, info);
+    }
+    let monitor = MonitorFromPoint(near, MONITOR_DEFAULTTONEAREST);
+    let _ = GetMonitorInfoW(monitor, &mut info);
+    (monitor, info)
+}
+
+/// Garde `v` entre deux bords ; s'il n'y a pas la place, le premier bord gagne (`clamp`, lui, plante).
+pub fn inside(v: i32, first: i32, last: i32) -> i32 {
+    v.min(last).max(first)
 }
 
 pub struct Gfx {
@@ -519,5 +536,29 @@ fn bitmap_props(scale: f32, options: D2D1_BITMAP_OPTIONS, alpha: D2D1_ALPHA_MODE
         dpiY: 96.0 * scale,
         bitmapOptions: options,
         colorContext: std::mem::ManuallyDrop::new(None),
+    }
+}
+
+#[cfg(test)]
+mod ecran_oublie {
+    use super::*;
+
+    #[test]
+    fn un_menu_trop_grand_ne_plante_pas() {
+        // les valeurs du plantage : écran mesuré à zéro, discussion large de 420
+        assert_eq!(inside(-210, 8, -428), 8);
+        assert_eq!((inside(5, 8, 100), inside(50, 8, 100), inside(500, 8, 100)), (8, 50, 100));
+    }
+
+    #[test]
+    fn un_numero_d_ecran_perime_est_remplace() {
+        let near = POINT { x: 10, y: 10 };
+        let stale = HMONITOR(0x7fff_1234usize as *mut _);
+        unsafe {
+            let (monitor, info) = screen(stale, near);
+            assert!(monitor != stale && info.rcMonitor.right > info.rcMonitor.left);
+            // un écran valable n'est pas changé
+            assert!(screen(monitor, near).0 == monitor);
+        }
     }
 }

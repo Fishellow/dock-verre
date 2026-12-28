@@ -121,8 +121,9 @@ pub fn slider_value(x: f32, column: f32) -> f32 {
 
 impl Panel {
     pub unsafe fn open(monitor: HMONITOR, class: &[u16], c: &Config) -> windows::core::Result<Panel> {
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(monitor, &mut info);
+        let mut mouse = POINT::default();
+        let _ = GetCursorPos(&mut mouse);
+        let (monitor, info) = crate::gfx::screen(monitor, mouse);
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let s = dx as f32 / 96.0;

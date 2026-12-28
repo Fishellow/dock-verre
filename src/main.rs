@@ -1365,6 +1365,12 @@ unsafe fn monitors() -> Vec<HMONITOR> {
     v
 }
 
+/// Le rectangle de cet écran, s'il existe encore.
+unsafe fn area(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcMonitor)
+}
+
 unsafe fn create(monitor: HMONITOR, class: &[u16]) -> windows::core::Result<Dock> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     let _ = GetMonitorInfoW(monitor, &mut info);
@@ -1625,7 +1631,12 @@ fn add_app(c: &mut Config, path: &str) -> bool {
 unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
     let one = CreateMutexW(None, true, PCWSTR(wide("DockVerreUnique").as_ptr()))?;
     if shot.is_none() && GetLastError() == ERROR_ALREADY_EXISTS {
-        return Ok(());
+        // Relancée après un plantage ou une mise à jour : Windows peut mettre du temps à fermer l'ancienne.
+        let patient = std::env::args().any(|a| a == "--apres-maj");
+        let turn = if patient { WaitForSingleObject(one, 30_000) } else { WAIT_TIMEOUT };
+        if turn != WAIT_OBJECT_0 && turn != WAIT_ABANDONED {
+            return Ok(());
+        }
     }
     let _keep = one;
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2666,6 +2677,13 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                 old_bar(false);
             }
             for d in &mut docks {
+                // Après une veille, le même écran peut revenir sous un autre numéro.
+                if area(d.monitor).is_none() {
+                    if let Some(m) = monitors().into_iter().find(|&m| area(m) == Some(d.area)) {
+                        d.monitor = m;
+                        d.dirty = true;
+                    }
+                }
                 let other = !sh.config.second && d.area.left != 0;
                 let hide = shot.is_none() && (other || fullscreen(d.monitor));
                 if hide != d.hidden {
