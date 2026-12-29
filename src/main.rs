@@ -389,7 +389,11 @@ unsafe fn windows_by_exe() -> Vec<(HWND, String, String)> {
             let mut len = buf.len() as u32;
             if QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok() {
                 let full = String::from_utf16_lossy(&buf[..len as usize]);
-                out.push((h, full.rsplit('\\').next().unwrap_or("").to_lowercase(), full));
+                let exe = full.rsplit('\\').next().unwrap_or("").to_lowercase();
+                match recents::web_app(h, &exe) {
+                    Some(app) => out.push((h, app.rsplit('\\').next().unwrap_or("").to_lowercase(), app)),
+                    None => out.push((h, exe, full)),
+                }
             }
             let _ = CloseHandle(p);
         }
@@ -406,6 +410,9 @@ unsafe fn open(path: &str) {
 
 /// Cette fenêtre est-elle à cette appli ? (Helium et Chrome ont le même nom de programme.)
 fn belongs(app: &App, exe: &str, full: &str) -> bool {
+    if full.starts_with("shell:") {
+        return app.path.eq_ignore_ascii_case(full);
+    }
     if app.exe.to_lowercase() != exe {
         return false;
     }
@@ -491,7 +498,8 @@ fn items(pinned: &[App], old: &[App], open: &[(HWND, String, String)]) -> Vec<Ap
             continue;
         }
         let file = full.rsplit('\\').next().unwrap_or(exe);
-        let name = friendly(full).unwrap_or_else(|| file.trim_end_matches(".exe").to_string());
+        let store = if full.starts_with("shell:") { unsafe { recents::store_name(full) } } else { None };
+        let name = store.or_else(|| friendly(full)).unwrap_or_else(|| file.trim_end_matches(".exe").to_string());
         list.push(App { name, path: full.clone(), exe: file.to_string() });
     }
     list
@@ -3112,5 +3120,26 @@ mod meme_nom_de_programme {
         let open = [CHROME, HELIUM].map(|f| (HWND::default(), "chrome.exe".to_string(), f.to_string()));
         let list = items(&[app("Chrome", CHROME)], &[], &open);
         assert_eq!(list.iter().map(|a| a.path.as_str()).collect::<Vec<_>>(), [CHROME, HELIUM]);
+    }
+}
+
+#[cfg(test)]
+mod netflix_dans_edge {
+    use super::{among, items, App};
+    use windows::Win32::Foundation::HWND;
+
+    const NETFLIX: &str = r"shell:AppsFolder\4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App";
+    const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+
+    #[test]
+    fn netflix_ouvert_reste_sous_son_icone() {
+        let pinned = [App { name: "Netflix".into(), path: NETFLIX.into(), exe: "appli-netflix".into() }];
+        let window = |full: &str| (HWND::default(), full.rsplit('\\').next().unwrap().to_lowercase(), full.to_string());
+        assert_eq!(items(&pinned, &[], &[window(NETFLIX)]).len(), 1);
+        assert!(among(&pinned[0], [NETFLIX.to_string()].iter()));
+        // Edge ouvert pour de vrai garde sa propre place
+        let list = items(&pinned, &[], &[window(NETFLIX), window(EDGE)]);
+        assert_eq!((list.len(), list[1].path.as_str()), (2, EDGE));
+        assert!(!among(&pinned[0], [EDGE.to_string()].iter()));
     }
 }

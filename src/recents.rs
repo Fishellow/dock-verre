@@ -33,6 +33,28 @@ unsafe fn id_of(store: &IPropertyStore) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
+/// Une appli du magasin affichée par un navigateur (Netflix dans Edge…) : son vrai chemin.
+pub unsafe fn web_app(hwnd: HWND, exe: &str) -> Option<String> {
+    if exe != "msedge.exe" && exe != "chrome.exe" {
+        return None;
+    }
+    let store = SHGetPropertyStoreForWindow::<_, IPropertyStore>(hwnd).ok()?;
+    store_path(&id_of(&store)?)
+}
+
+/// Seules les applis du magasin ont un « ! » dans leur nom ; Edge et Chrome eux-mêmes n'en ont pas.
+fn store_path(id: &str) -> Option<String> {
+    let (package, _) = id.split_once('!')?;
+    (!package.to_lowercase().starts_with("microsoft.microsoftedge")).then(|| format!("shell:AppsFolder\\{id}"))
+}
+
+/// Le nom affiché d'une appli du magasin.
+pub unsafe fn store_name(path: &str) -> Option<String> {
+    let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(path).as_ptr()), None).ok()?;
+    let name = take(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?);
+    (!name.is_empty()).then_some(name)
+}
+
 /// Un programme installé « normalement » est connu par son dossier standard suivi de la suite du chemin.
 unsafe fn known_folder_id(exe: &str) -> Option<String> {
     for folder in [FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, FOLDERID_System, FOLDERID_Windows] {
@@ -150,5 +172,18 @@ mod essais {
                 println!("{} ({path}) : {} fichiers {:?}", app["name"], found.len(), ids(path, &[]));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod applis_web {
+    #[test]
+    fn netflix_n_est_pas_edge() {
+        let netflix = "4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App";
+        assert_eq!(super::store_path(netflix).as_deref(), Some(r"shell:AppsFolder\4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App"));
+        // les fenêtres normales des navigateurs restent aux navigateurs
+        assert_eq!(super::store_path("MSEdge"), None);
+        assert_eq!(super::store_path("Helium.L6TWYRZC5M6WEELJHLQRNKGU.UserData.Profile1"), None);
+        assert_eq!(super::store_path("Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!App"), None);
     }
 }
