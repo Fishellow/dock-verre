@@ -2840,6 +2840,8 @@ unsafe fn run(shot: Option<String>, shelf: bool) -> windows::core::Result<()> {
                     if let Some((p, _)) = &popup {
                         anim::skip(p.hwnd);
                     }
+                } else if matches!(&p.kind, popup::Kind::Tray(_)) {
+                    p.retouch(list);
                 }
             }
         }

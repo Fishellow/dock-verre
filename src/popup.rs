@@ -115,6 +115,12 @@ impl Popup {
         Ok(Popup { hwnd, monitor, g, close: false, kind, anchor, icons, size, hits: Vec::new(), over: None, opened: std::time::Instant::now() })
     }
 
+    /// Mêmes icônes en nombre, mais relues : on change les images sans rouvrir le menu.
+    pub unsafe fn retouch(&mut self, list: Vec<tray::Icon>) {
+        self.icons = list.iter().map(|i| self.g.bitmap(i.width, i.height, &i.pixels)).collect();
+        self.kind = Kind::Tray(list);
+    }
+
     /// Numéro de la ligne (menu) ou de l'icône sous la souris.
     pub fn hit(&self, x: f32, y: f32) -> Option<usize> {
         self.hits.iter().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|h| h.1)

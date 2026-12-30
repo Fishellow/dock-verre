@@ -86,6 +86,64 @@ pub fn read_battery() {
     });
 }
 
+/// Les icônes du sous-menu et leur case, dans la fenêtre.
+unsafe fn cells(menu: HWND) -> Vec<(String, RECT)> {
+    let mut o = RECT::default();
+    let _ = GetWindowRect(menu, &mut o);
+    let found = elements(menu).unwrap_or_default();
+    let case = |e: &IUIAutomationElement| {
+        let r = e.CurrentBoundingRectangle().ok()?;
+        Some((name(e), RECT { left: r.left - o.left, top: r.top - o.top, right: r.right - o.left, bottom: r.bottom - o.top }))
+    };
+    found.iter().filter(|e| id(e) == "NotifyItemIcon").filter_map(case).collect()
+}
+
+/// Mêmes cases aux mêmes endroits : le sous-menu ne glisse plus.
+fn still(a: &[(String, RECT)], b: &[(String, RECT)]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.1 == b.1)
+}
+
+/// Attend la fin de l'animation d'ouverture : plus ou moins longue selon la charge du PC.
+unsafe fn settle(menu: HWND) {
+    let start = Instant::now();
+    let mut before = cells(menu);
+    while start.elapsed() < Duration::from_millis(600) {
+        std::thread::sleep(Duration::from_millis(30));
+        let now = cells(menu);
+        if still(&before, &now) {
+            return;
+        }
+        before = now;
+    }
+}
+
+/// Lit les icônes sur une photo prise menu immobile. Rien si le menu bouge ou se referme :
+/// mieux vaut garder les icônes d'avant que d'en montrer des coupées.
+unsafe fn capture(menu: HWND) -> Option<Vec<Icon>> {
+    let start = Instant::now();
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let before = cells(menu);
+        let (w, h, shot) = photo(menu)?;
+        let late = start.elapsed() > Duration::from_millis(500);
+        let inside = |r: &RECT| r.left >= 0 && r.top >= 0 && r.right <= w && r.bottom <= h;
+        if still(&before, &cells(menu)) && before.iter().all(|(_, r)| inside(r)) {
+            // Deux photos pareilles, sauf si une icône est animée : on ne l'attend pas sans fin.
+            if late || last.as_ref() == Some(&shot) {
+                let icon = |(name, area): (String, RECT)| {
+                    let (width, height, pixels) = cut(&shot, w, h, area);
+                    Icon { name, width, height, pixels }
+                };
+                return Some(before.into_iter().map(icon).collect());
+            }
+            last = Some(shot);
+        } else if late {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
 /// Ouvre le sous-menu de Windows hors de l'écran, fait `f`, et rend la barre invisible à nouveau.
 unsafe fn with_overflow(keep_open: bool, f: impl FnOnce(HWND)) -> windows::core::Result<()> {
     let front = GetForegroundWindow();
@@ -116,6 +174,7 @@ unsafe fn with_overflow(keep_open: bool, f: impl FnOnce(HWND)) -> windows::core:
         };
         let _ = SetWindowPos(menu, None, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         std::thread::sleep(Duration::from_millis(150));
+        settle(menu);
         f(menu);
         if !keep_open && IsWindowVisible(menu).as_bool() {
             let _ = button.Invoke();
@@ -213,20 +272,7 @@ pub fn refresh() {
     }
     background(|| unsafe {
         let _ = with_overflow(false, |menu| {
-            let mut origin = RECT::default();
-            let _ = GetWindowRect(menu, &mut origin);
-            let Some((w, h, shot)) = photo(menu) else { return };
-            let Ok(found) = elements(menu) else { return };
-            let icons: Vec<Icon> = found
-                .iter()
-                .filter(|e| id(e) == "NotifyItemIcon")
-                .filter_map(|e| {
-                    let r = e.CurrentBoundingRectangle().ok()?;
-                    let area = RECT { left: r.left - origin.left, top: r.top - origin.top, right: r.right - origin.left, bottom: r.bottom - origin.top };
-                    let (width, height, pixels) = cut(&shot, w, h, area);
-                    Some(Icon { name: name(e), width, height, pixels })
-                })
-                .collect();
+            let Some(icons) = capture(menu) else { return };
             if !icons.is_empty() {
                 *ICONS.lock().unwrap() = icons;
                 FRESH.store(true, Ordering::SeqCst);
@@ -339,5 +385,46 @@ mod tests {
         assert_eq!(read(&["Casque PRO X — éteint ou hors de portée", "Souris Scyrox — 90 %"]), ("90 %".into(), String::new()));
         assert_eq!(read(&["Son", "100 % de rien"]), ("100 %".into(), String::new()));
         assert_eq!(read(&["Réseau", "%"]), (String::new(), String::new()));
+    }
+}
+
+#[cfg(test)]
+mod ouverture {
+    use super::*;
+
+    #[test]
+    fn un_menu_qui_glisse_n_est_pas_immobile() {
+        let at = |top| vec![("Son".to_string(), RECT { left: 17, top, right: 57, bottom: top + 40 })];
+        assert!(still(&at(17), &at(17)));
+        assert!(!still(&at(21), &at(17)));
+        assert!(!still(&at(17), &[]));
+        assert!(!still(&[], &[]));
+    }
+
+    /// À lancer à la main : ouvre plusieurs fois le vrai sous-menu, les icônes doivent être les mêmes.
+    #[test]
+    #[ignore]
+    fn les_icones_sont_les_memes_a_chaque_ouverture() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut turns: Vec<Vec<Icon>> = Vec::new();
+            for turn in 0..8 {
+                let start = Instant::now();
+                with_overflow(false, |menu| {
+                    let icons = capture(menu);
+                    println!("tour {turn} : {:?} icônes en {} ms", icons.as_ref().map(Vec::len), start.elapsed().as_millis());
+                    turns.extend(icons);
+                })
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            assert!(turns.len() >= 7, "{} lectures réussies", turns.len());
+            for t in &turns[1..] {
+                assert_eq!(t.len(), turns[0].len());
+                let changed: Vec<_> = t.iter().zip(&turns[0]).filter(|(a, b)| a.pixels != b.pixels).map(|(a, _)| &a.name).collect();
+                println!("différentes du tour 0 : {changed:?}");
+                assert!(changed.len() <= 2, "{changed:?}");
+            }
+        }
     }
 }
