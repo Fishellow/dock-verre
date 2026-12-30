@@ -57,6 +57,26 @@ unsafe fn bridge() -> windows::core::Result<HWND> {
     FindWindowExW(bar, None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
 }
 
+/// (classe, texte entier, bord gauche) d'un bouton de la barre Windows.
+fn button(e: &IUIAutomationElement) -> (String, String, i32) {
+    unsafe {
+        (
+            e.CurrentClassName().map(|s| s.to_string()).unwrap_or_default(),
+            e.CurrentName().map(|s| s.to_string()).unwrap_or_default(),
+            e.CurrentBoundingRectangle().map(|r| r.left).unwrap_or(i32::MAX),
+        )
+    }
+}
+
+/// La flèche des icônes cachées. Le micro, la langue, le réseau, l'heure… portent le même
+/// identifiant qu'elle, dans un ordre qui change : cliquer sur le micro ouvre les Paramètres.
+/// Elle est un bouton ordinaire, au texte d'une seule ligne (la langue en a plusieurs), le plus à gauche.
+fn arrow(buttons: &[(String, String, i32)]) -> Option<usize> {
+    let lines = |t: &str| t.lines().filter(|l| !l.trim().is_empty()).count();
+    let plain = |b: &(String, String, i32)| b.0 == "SystemTray.NormalButton" && lines(&b.1) == 1;
+    (0..buttons.len()).filter(|&i| plain(&buttons[i])).min_by_key(|&i| buttons[i].2)
+}
+
 /// Le pourcentage écrit dans le nom d'une icône : « Souris — 90 % » donne « 90 % ».
 fn percent(name: &str) -> Option<String> {
     let before = name.split_once('%')?.0.trim_end();
@@ -154,7 +174,9 @@ unsafe fn with_overflow(keep_open: bool, f: impl FnOnce(HWND)) -> windows::core:
     let _ = ShowWindow(bar, SW_SHOWNA);
     std::thread::sleep(Duration::from_millis(120));
     let result = (|| {
-        let chevron = elements(bridge()?)?.into_iter().find(|e| id(e) == "SystemTrayIcon").ok_or_else(windows::core::Error::from_win32)?;
+        let all: Vec<_> = elements(bridge()?)?.into_iter().filter(|e| id(e) == "SystemTrayIcon").collect();
+        let seen: Vec<_> = all.iter().map(button).collect();
+        let chevron = &all[arrow(&seen).ok_or_else(|| windows::core::Error::from(E_FAIL))?];
         let button: IUIAutomationInvokePattern = chevron.GetCurrentPatternAs(UIA_InvokePatternId)?;
         // Déjà créé mais caché : on le rend invisible avant qu'il apparaisse.
         let ghost = FindWindowW(w!("TopLevelWindowForOverflowXamlIsland"), None).ok().map(|m| {
@@ -367,7 +389,37 @@ mod decoupe {
 
 #[cfg(test)]
 mod tests {
-    use super::levels;
+    use super::{arrow, levels};
+
+    #[test]
+    fn la_fleche_n_est_pas_confondue_avec_le_micro() {
+        let b = |class: &str, name: &str, x| (format!("SystemTray.{class}"), name.to_string(), x);
+        let mut bar = vec![
+            b("AccentText", "Confidentialité\nMicrophone utilisé par : Discord", 1694),
+            b("NormalButton", "Indicateur d’entrée\nAnglais (États-Unis)", 1726),
+            b("AccentButton", "Réseau\nAccès Internet", 1774),
+            b("OmniButton", "Horloge 00:34", 1834),
+            b("ShowDesktopButton", "Afficher le Bureau", 1908),
+            b("NormalButton", "Afficher les icônes cachées", 1566),
+        ];
+        assert_eq!(arrow(&bar), Some(5));
+        // Pas de flèche : on ne clique sur rien d'autre.
+        bar.pop();
+        assert_eq!(arrow(&bar), None);
+    }
+
+    /// À lancer à la main, ne clique sur rien : montre les boutons de la vraie barre et celui choisi.
+    #[test]
+    #[ignore]
+    fn la_fleche_de_la_vraie_barre() {
+        unsafe {
+            let _ = super::CoInitializeEx(None, super::COINIT_MULTITHREADED);
+            let all = super::elements(super::bridge().unwrap()).unwrap();
+            let seen: Vec<_> = all.iter().filter(|e| super::id(e) == "SystemTrayIcon").map(super::button).collect();
+            println!("{seen:#?}");
+            println!("choisi : {:?}", seen[arrow(&seen).unwrap()]);
+        }
+    }
 
     fn read(names: &[&str]) -> (String, String) {
         levels(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
